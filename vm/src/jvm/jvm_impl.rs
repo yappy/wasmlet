@@ -101,11 +101,94 @@ impl JVM {
         Ok(reference)
     }
 
-    fn object(&self, reference: u32) -> anyhow::Result<&HeapObject> {
+    fn object_index(reference: u32) -> anyhow::Result<usize> {
         let index = reference.checked_sub(1).context("null reference")?;
+        Ok(index as usize)
+    }
+
+    fn object(&self, reference: u32) -> anyhow::Result<&HeapObject> {
         self.heap
-            .get(index as usize)
+            .get(Self::object_index(reference)?)
             .context("invalid heap reference")
+    }
+
+    fn class_hierarchy(&self, mut class: Rc<JClass>) -> anyhow::Result<Vec<Rc<JClass>>> {
+        let mut hierarchy = Vec::new();
+        loop {
+            anyhow::ensure!(
+                hierarchy.len() < self.classes.len(),
+                "cyclic superclass chain"
+            );
+            hierarchy.push(Rc::clone(&class));
+            let Some(superclass) = &class.super_class else {
+                return Ok(hierarchy);
+            };
+            class = self.get_class(superclass)?;
+        }
+    }
+
+    fn new_instance(&mut self, class: Rc<JClass>) -> anyhow::Result<u32> {
+        anyhow::ensure!(
+            class.access_flags & (acc_class::ABSTRACT | acc_class::INTERFACE) == 0,
+            "cannot instantiate {}",
+            class.this_class
+        );
+        let mut fields = HashMap::new();
+        for declaring_class in self.class_hierarchy(Rc::clone(&class))? {
+            for field in declaring_class.fields.values() {
+                if field.access_flags & acc_field::STATIC == 0 {
+                    // Zero slots represent the JVM default for all field types.
+                    fields.insert(
+                        (
+                            Rc::clone(&declaring_class.this_class),
+                            field.name_desc.clone(),
+                        ),
+                        [0; 2],
+                    );
+                }
+            }
+        }
+        self.allocate(HeapObject::Instance(Instance { class, fields }))
+    }
+
+    fn resolve_instance_field(
+        &self,
+        cp: &ConstantPool,
+        index: u16,
+    ) -> anyhow::Result<(InstanceFieldKey, Rc<FieldInfo>)> {
+        let (class, name, descriptor) = cp.get_field(index)?;
+        let signature = format!("{name}{descriptor}");
+        for declaring_class in self.class_hierarchy(self.get_class(&class)?)? {
+            if let Some(field) = declaring_class.fields.get(&signature) {
+                anyhow::ensure!(
+                    field.access_flags & acc_field::STATIC == 0,
+                    "field is static"
+                );
+                return Ok((
+                    (Rc::clone(&declaring_class.this_class), signature),
+                    Rc::clone(field),
+                ));
+            }
+        }
+        anyhow::bail!("field {class}.{signature} not found")
+    }
+
+    fn instance_field_slots(
+        &mut self,
+        reference: u32,
+        key: &InstanceFieldKey,
+    ) -> anyhow::Result<&mut [u32; 2]> {
+        let object = self
+            .heap
+            .get_mut(Self::object_index(reference)?)
+            .context("invalid heap reference")?;
+        let HeapObject::Instance(instance) = object else {
+            anyhow::bail!("reference is not a class instance");
+        };
+        instance
+            .fields
+            .get_mut(key)
+            .context("field is not in receiver")
     }
 
     pub fn intern_string(&mut self, text: Rc<String>) -> anyhow::Result<u32> {
@@ -148,37 +231,50 @@ impl JVM {
         args: &[u32],
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            method.access_flags & acc_method::STATIC != 0,
-            "method is not static"
-        );
-        anyhow::ensure!(
-            method.ret_type.is_none(),
-            "only void static calls are supported"
-        );
-        anyhow::ensure!(
-            method.param_types.iter().all(|t| t.array_dim > 0
-                || !matches!(t.ctype, JComponentType::Long | JComponentType::Double)),
-            "two-slot parameters are not supported"
-        );
-        anyhow::ensure!(
-            args.len() == method.param_types.len(),
+            args.len() == Self::void_argument_count(&method, true)?,
             "incorrect argument count"
         );
+        self.invoke_void(th, cls, method, args)
+    }
+
+    fn void_argument_count(method: &MethodInfo, is_static: bool) -> anyhow::Result<usize> {
+        anyhow::ensure!(
+            (method.access_flags & acc_method::STATIC != 0) == is_static,
+            "method static flag does not match invocation"
+        );
+        anyhow::ensure!(method.ret_type.is_none(), "only void calls are supported");
+        anyhow::ensure!(
+            method.param_types.iter().all(|t| t.slot_count() == 1),
+            "two-slot parameters are not supported"
+        );
+        Ok(method.param_types.len() + usize::from(!is_static))
+    }
+
+    fn invoke_void(
+        &mut self,
+        th: &mut JThreadContext,
+        cls: Rc<JClass>,
+        method: Rc<MethodInfo>,
+        locals: &[u32],
+    ) -> anyhow::Result<()> {
         if method.access_flags & acc_method::NATIVE != 0 {
             let function = self
                 .native_methods
                 .get(&(cls.this_class.to_string(), method.name_desc.clone()))
                 .context("native method is not bound")?
                 .clone();
-            return function(self, args);
+            return function(self, locals);
         }
-        let frame = th.new_frame(cls, method)?;
+        let MethodBody::Java(code) = &method.method_body else {
+            anyhow::bail!("no code");
+        };
         anyhow::ensure!(
-            args.len() <= frame.sp as usize,
+            locals.len() <= code.max_locals as usize,
             "arguments exceed max_locals"
         );
+        let frame = th.new_frame(cls, method)?;
         let base = frame.range.start as usize;
-        th.stack[base..base + args.len()].copy_from_slice(args);
+        th.stack[base..base + locals.len()].copy_from_slice(locals);
         Ok(())
     }
 
@@ -188,9 +284,9 @@ impl JVM {
             match result {
                 ExecOpResult::Continue => unreachable!(),
                 ExecOpResult::PopFrame => th.stack.truncate(frame.range.start as usize),
-                ExecOpResult::InvokeStatic(class, method, args) => {
+                ExecOpResult::Invoke(class, method, locals) => {
                     th.push_frame(frame);
-                    self.invoke_static(th, class, method, &args)?;
+                    self.invoke_void(th, class, method, &locals)?;
                 }
             }
         }
@@ -240,7 +336,7 @@ enum ExecOpResult {
     /// Return from the method.
     PopFrame,
     /// Invoke a new method.
-    InvokeStatic(Rc<JClass>, Rc<MethodInfo>, Vec<u32>),
+    Invoke(Rc<JClass>, Rc<MethodInfo>, Vec<u32>),
 }
 
 impl JVM {
@@ -281,8 +377,17 @@ impl JVM {
                 frame.push(stack, slot)?;
                 ExecOpResult::Continue
             }
-            Op::Iconst0 => {
+            Op::Iconst0 | Op::AconstNull => {
                 frame.push(stack, 0)?;
+                ExecOpResult::Continue
+            }
+            Op::Bipush { byte } => {
+                frame.push(stack, i32::from(byte as i8) as u32)?;
+                ExecOpResult::Continue
+            }
+            Op::Dup => {
+                let value = frame.peek(stack)?;
+                frame.push(stack, value)?;
                 ExecOpResult::Continue
             }
             Op::Aload0 | Op::Iload1 => {
@@ -321,7 +426,49 @@ impl JVM {
                 frame.push(stack, value)?;
                 ExecOpResult::Continue
             }
-            Op::InvokeStatic { index } => {
+            Op::New { index } => {
+                let name = cls.constant_pool.get_class(index)?;
+                let reference = self.new_instance(self.get_class(&name)?)?;
+                frame.push(stack, reference)?;
+                ExecOpResult::Continue
+            }
+            Op::GetField { index } => {
+                let (key, field) = self.resolve_instance_field(&cls.constant_pool, index)?;
+                let reference = frame.pop(stack)?;
+                let slots = *self.instance_field_slots(reference, &key)?;
+                for value in &slots[..field.jtype.slot_count()] {
+                    frame.push(stack, *value)?;
+                }
+                ExecOpResult::Continue
+            }
+            Op::PutField { index } => {
+                let (key, field) = self.resolve_instance_field(&cls.constant_pool, index)?;
+                if field.access_flags & acc_field::FINAL != 0 {
+                    anyhow::ensure!(
+                        key.0 == cls.this_class && frame.method.name.as_str() == "<init>",
+                        "final instance field can only be written in its declaring constructor"
+                    );
+                }
+                let mut slots = [0; 2];
+                for slot in slots[..field.jtype.slot_count()].iter_mut().rev() {
+                    *slot = frame.pop(stack)?;
+                }
+                if field.jtype.array_dim == 0 {
+                    let value = slots[0];
+                    slots[0] = match field.jtype.ctype {
+                        JComponentType::Boolean => value & 1,
+                        JComponentType::Byte => i32::from(value as i8) as u32,
+                        JComponentType::Char => u32::from(value as u16),
+                        JComponentType::Short => i32::from(value as i16) as u32,
+                        _ => value,
+                    };
+                }
+                let reference = frame.pop(stack)?;
+                *self.instance_field_slots(reference, &key)? = slots;
+                ExecOpResult::Continue
+            }
+            Op::InvokeStatic { index } | Op::InvokeSpecial { index } => {
+                let is_static = matches!(op, Op::InvokeStatic { .. });
                 let ConstInfo::Methodref {
                     class,
                     name,
@@ -330,14 +477,31 @@ impl JVM {
                 else {
                     anyhow::bail!("constant is not a method reference");
                 };
+                if !is_static {
+                    anyhow::ensure!(
+                        name.as_str() == "<init>",
+                        "invokespecial only supports constructors"
+                    );
+                }
                 let target_class = self.get_class(class)?;
                 let method = target_class.get_method(&format!("{name}{descriptor}"))?;
-                let mut args = Vec::with_capacity(method.param_types.len());
-                for _ in &method.param_types {
-                    args.push(frame.pop(stack)?);
+                let count = Self::void_argument_count(&method, is_static)?;
+                let mut locals = vec![0; count];
+                for slot in locals.iter_mut().rev() {
+                    *slot = frame.pop(stack)?;
                 }
-                args.reverse();
-                ExecOpResult::InvokeStatic(target_class, method, args)
+                if !is_static {
+                    let HeapObject::Instance(receiver) = self.object(locals[0])? else {
+                        anyhow::bail!("constructor receiver is not a class instance");
+                    };
+                    anyhow::ensure!(
+                        self.class_hierarchy(Rc::clone(&receiver.class))?
+                            .iter()
+                            .any(|ancestor| ancestor.this_class == target_class.this_class),
+                        "constructor class is not in receiver hierarchy"
+                    );
+                }
+                ExecOpResult::Invoke(target_class, method, locals)
             }
             Op::Return => ExecOpResult::PopFrame,
             _ => anyhow::bail!("unimplemented instruction: {op:?}"),
@@ -368,12 +532,17 @@ impl JStackFrame {
     }
 
     fn pop(&mut self, stack: &[u32]) -> anyhow::Result<u32> {
+        let value = self.peek(stack)?;
+        self.sp -= 1;
+        Ok(value)
+    }
+
+    fn peek(&self, stack: &[u32]) -> anyhow::Result<u32> {
         let MethodBody::Java(code) = &self.method.method_body else {
             anyhow::bail!("no Java code");
         };
         anyhow::ensure!(self.sp > code.max_locals as u32, "operand stack underflow");
-        self.sp -= 1;
-        Ok(stack[(self.range.start + self.sp) as usize])
+        Ok(stack[(self.range.start + self.sp - 1) as usize])
     }
 
     fn branch(&mut self, pc: u32, offset: i16) -> anyhow::Result<()> {
@@ -452,6 +621,156 @@ impl JClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_original_masao_constructor_and_reads_fields() {
+        use std::cell::RefCell;
+
+        let mut vm = JVM::new();
+        stdlib::load_core(&mut vm);
+        for bytes in crate::res::MC_CLASS_FILES {
+            vm.load_class(bytes).unwrap();
+        }
+
+        let masao = Rc::new("MasaoConstruction".to_string());
+        let driver_name = Rc::new("ConstructorTest".to_string());
+        let field_ref = |name: &str| ConstInfo::Fieldref {
+            class: Rc::clone(&masao),
+            name: Rc::new(name.into()),
+            descriptor: Rc::new("I".into()),
+        };
+        let methods = [
+            MethodInfo {
+                access_flags: acc_method::STATIC,
+                name: Rc::new("run".into()),
+                descriptor: Rc::new("()V".into()),
+                name_desc: "run()V".into(),
+                method_body: MethodBody::Java(Code {
+                    max_stack: 2,
+                    max_locals: 0,
+                    code: vec![
+                        0xbb, 0, 1,    // new MasaoConstruction
+                        0x59, // dup
+                        0xb7, 0, 2,    // invokespecial MasaoConstruction.<init>
+                        0x59, // dup
+                        0xb4, 0, 3, // getfield th_interval
+                        0xb8, 0, 5, // invokestatic record
+                        0xb4, 0, 4, // getfield th_jm
+                        0xb8, 0, 5,    // invokestatic record
+                        0xb1, // return
+                    ],
+                    exception_table: vec![],
+                }),
+                ret_type: None,
+                param_types: vec![],
+            },
+            MethodInfo {
+                access_flags: acc_method::STATIC | acc_method::NATIVE,
+                name: Rc::new("record".into()),
+                descriptor: Rc::new("(I)V".into()),
+                name_desc: "record(I)V".into(),
+                method_body: MethodBody::None,
+                ret_type: None,
+                param_types: vec![JType::scalar_of(JComponentType::Int)],
+            },
+        ]
+        .into_iter()
+        .map(|method| (method.name_desc.clone(), Rc::new(method)))
+        .collect();
+        let mut driver = parse::define_native_class(
+            &driver_name,
+            Some("java/lang/Object"),
+            HashMap::new(),
+            methods,
+        );
+        driver.constant_pool = ConstantPool {
+            pool: vec![
+                ConstInfo::None,
+                ConstInfo::Class {
+                    name: Rc::clone(&masao),
+                },
+                ConstInfo::Methodref {
+                    class: Rc::clone(&masao),
+                    name: Rc::new("<init>".into()),
+                    descriptor: Rc::new("()V".into()),
+                },
+                field_ref("th_interval"),
+                field_ref("th_jm"),
+                ConstInfo::Methodref {
+                    class: Rc::clone(&driver_name),
+                    name: Rc::new("record".into()),
+                    descriptor: Rc::new("(I)V".into()),
+                },
+            ],
+        };
+        vm.load_native_class(driver);
+
+        let values = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&values);
+        vm.bind_native(&driver_name, "record(I)V", move |_, args| {
+            captured.borrow_mut().push(args[0]);
+            Ok(())
+        });
+
+        let class = vm.get_class(&driver_name).unwrap();
+        let method = class.get_method("run()V").unwrap();
+        let mut thread = JThreadContext::default();
+        vm.invoke_static(&mut thread, class, method, &[]).unwrap();
+        vm.run(&mut thread).unwrap();
+        assert_eq!(*values.borrow(), [70, 10]);
+        assert!(thread.frames.is_empty());
+        assert!(thread.stack.is_empty());
+    }
+
+    #[test]
+    fn inherited_and_hidden_fields_have_separate_slots() {
+        let mut vm = JVM::new();
+        stdlib::load_core(&mut vm);
+        let field = Rc::new(FieldInfo {
+            access_flags: 0,
+            name: Rc::new("value".into()),
+            descriptor: Rc::new("I".into()),
+            name_desc: "valueI".into(),
+            constant_value: None,
+            jtype: JType::scalar_of(JComponentType::Int),
+        });
+        for (class, parent, declares_field) in [
+            ("Parent", "java/lang/Object", true),
+            ("Child", "Parent", false),
+            ("Grandchild", "Child", true),
+        ] {
+            let mut fields = HashMap::new();
+            if declares_field {
+                fields.insert(field.name_desc.clone(), Rc::clone(&field));
+            }
+            vm.load_native_class(parse::define_native_class(
+                class,
+                Some(parent),
+                fields,
+                HashMap::new(),
+            ));
+        }
+        let field_ref = |class: &str| ConstInfo::Fieldref {
+            class: Rc::new(class.into()),
+            name: Rc::clone(&field.name),
+            descriptor: Rc::clone(&field.descriptor),
+        };
+        let cp = ConstantPool {
+            pool: vec![ConstInfo::None, field_ref("Child"), field_ref("Grandchild")],
+        };
+        let (inherited, _) = vm.resolve_instance_field(&cp, 1).unwrap();
+        let (hidden, _) = vm.resolve_instance_field(&cp, 2).unwrap();
+        assert_eq!(inherited.0.as_str(), "Parent");
+        assert_eq!(hidden.0.as_str(), "Grandchild");
+
+        let class = vm.get_class("Grandchild").unwrap();
+        let first = vm.new_instance(Rc::clone(&class)).unwrap();
+        let second = vm.new_instance(class).unwrap();
+        assert_eq!(vm.instance_field_slots(first, &inherited).unwrap()[0], 0);
+        vm.instance_field_slots(first, &inherited).unwrap()[0] = 42;
+        assert_eq!(vm.instance_field_slots(first, &hidden).unwrap()[0], 0);
+        assert_eq!(vm.instance_field_slots(second, &inherited).unwrap()[0], 0);
+    }
 
     #[test]
     fn hello_runs_with_empty_and_multiple_arguments() {

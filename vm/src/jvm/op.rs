@@ -357,6 +357,7 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         0x2a => Op::Aload0,
         0x32 => Op::Aaload,
         0x3c => Op::Istore1,
+        0x59 => Op::Dup,
         0x84 => Op::Iinc {
             index: rest.try_get_u8().context("invalid op")?,
             constant: rest.try_get_i8().context("invalid op")?,
@@ -371,6 +372,12 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         0xb2 => Op::GetStatic {
             index: rest.try_get_u16().context("invalid op")?,
         },
+        0xb4 => Op::GetField {
+            index: rest.try_get_u16().context("invalid op")?,
+        },
+        0xb5 => Op::PutField {
+            index: rest.try_get_u16().context("invalid op")?,
+        },
         0xb6 => {
             let index = rest.try_get_u16().context("invalid op")?;
             Op::InvokeVirtual { index }
@@ -383,6 +390,9 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
             let index = rest.try_get_u16().context("invalid op")?;
             Op::InvokeStatic { index }
         }
+        0xbb => Op::New {
+            index: rest.try_get_u16().context("invalid op")?,
+        },
         0xbe => Op::Arraylength,
         _ => anyhow::bail!("unsupported opcode: 0x{opcode:02x}"),
     };

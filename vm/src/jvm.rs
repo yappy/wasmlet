@@ -21,7 +21,16 @@ pub struct JVM {
 enum HeapObject {
     String(Rc<String>),
     ReferenceArray(Vec<u32>),
+    Instance(Instance),
 }
+
+struct Instance {
+    class: Rc<JClass>,
+    // Include the declaring class so a field hidden by a subclass has its own slots.
+    fields: HashMap<InstanceFieldKey, [u32; 2]>,
+}
+
+type InstanceFieldKey = (Rc<String>, String);
 
 type NativeBinding = Rc<dyn Fn(&mut JVM, &[u32]) -> anyhow::Result<()>>;
 
@@ -76,6 +85,16 @@ struct JType {
 }
 
 impl JType {
+    fn slot_count(&self) -> usize {
+        if self.array_dim == 0
+            && matches!(self.ctype, JComponentType::Long | JComponentType::Double)
+        {
+            2
+        } else {
+            1
+        }
+    }
+
     fn scalar_of(ctype: JComponentType) -> Self {
         Self {
             array_dim: 0,
