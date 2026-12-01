@@ -340,7 +340,12 @@ pub enum Op {
 }
 
 pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
-    let mut rest = bcode;
+    next_op_at(bcode, 0)
+}
+
+pub(super) fn next_op_at(bcode: &[u8], pc: usize) -> anyhow::Result<(Op, usize)> {
+    let instruction = bcode.get(pc..).context("invalid pc")?;
+    let mut rest = instruction;
     let opcode = rest.try_get_u8().context("invalid pc")?;
 
     let op = match opcode {
@@ -368,6 +373,12 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         0x14 => Op::Ldc2W {
             index: rest.try_get_u16()?,
         },
+        0x15 => Op::Iload {
+            index: rest.try_get_u8()?,
+        },
+        0x19 => Op::Aload {
+            index: rest.try_get_u8()?,
+        },
         0x1a => Op::Iload0,
         0x1b => Op::Iload1,
         0x1c => Op::Iload2,
@@ -376,7 +387,15 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         0x2b => Op::Aload1,
         0x2c => Op::Aload2,
         0x2d => Op::Aload3,
+        0x2e => Op::Iaload,
         0x32 => Op::Aaload,
+        0x35 => Op::Saload,
+        0x36 => Op::Istore {
+            index: rest.try_get_u8()?,
+        },
+        0x3a => Op::Astore {
+            index: rest.try_get_u8()?,
+        },
         0x3b => Op::Istore0,
         0x3c => Op::Istore1,
         0x3d => Op::Istore2,
@@ -385,13 +404,30 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         0x4c => Op::Astore1,
         0x4d => Op::Astore2,
         0x4e => Op::Astore3,
+        0x4f => Op::Iastore,
+        0x53 => Op::Aastore,
+        0x56 => Op::Sastore,
         0x57 => Op::Pop,
         0x59 => Op::Dup,
         0x60 => Op::Iadd,
         0x64 => Op::Isub,
+        0x68 => Op::Imul,
         0x84 => Op::Iinc {
             index: rest.try_get_u8().context("invalid op")?,
             constant: rest.try_get_i8().context("invalid op")?,
+        },
+        0x85 => Op::I2L,
+        0x99 => Op::Ifeq {
+            branch: rest.try_get_i16()?,
+        },
+        0x9a => Op::Ifne {
+            branch: rest.try_get_i16()?,
+        },
+        0x9b => Op::Iflt {
+            branch: rest.try_get_i16()?,
+        },
+        0x9c => Op::Ifge {
+            branch: rest.try_get_i16()?,
         },
         0x9d => Op::Ifgt {
             branch: rest.try_get_i16()?,
@@ -399,8 +435,20 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         0x9e => Op::Ifle {
             branch: rest.try_get_i16()?,
         },
+        0x9f => Op::IfIcmpeq {
+            branch: rest.try_get_i16()?,
+        },
+        0xa0 => Op::IfIcmpne {
+            branch: rest.try_get_i16()?,
+        },
+        0xa1 => Op::IfIcmplt {
+            branch: rest.try_get_i16()?,
+        },
         0xa2 => Op::IfIcmpge {
             branch: rest.try_get_i16().context("invalid op")?,
+        },
+        0xa3 => Op::IfIcmpgt {
+            branch: rest.try_get_i16()?,
         },
         0xa4 => Op::IfIcmple {
             branch: rest.try_get_i16()?,
@@ -408,6 +456,25 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         0xa7 => Op::Goto {
             branch: rest.try_get_i16().context("invalid op")?,
         },
+        0xab => {
+            // The default offset starts at a four-byte boundary in the method.
+            let padding = 3 - pc % 4;
+            anyhow::ensure!(rest.len() >= padding, "truncated lookupswitch padding");
+            rest.advance(padding);
+            let default = rest.try_get_i32()?;
+            let npairs = rest.try_get_i32()?;
+            let count = usize::try_from(npairs).context("negative lookupswitch pair count")?;
+            anyhow::ensure!(count <= rest.len() / 8, "truncated lookupswitch pairs");
+            let mut match_offsets = Vec::with_capacity(count);
+            for _ in 0..count {
+                match_offsets.push((rest.try_get_i32()?, rest.try_get_i32()?));
+            }
+            Op::Lookupswitch {
+                default,
+                npairs,
+                match_offsets,
+            }
+        }
         0xac => Op::Ireturn,
         0xad => Op::Lreturn,
         0xae => Op::Freturn,
@@ -441,8 +508,18 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         0xbb => Op::New {
             index: rest.try_get_u16().context("invalid op")?,
         },
+        0xbc => Op::Newarray {
+            atype: rest.try_get_u8()?,
+        },
+        0xbd => Op::Anewarray {
+            index: rest.try_get_u16()?,
+        },
         0xbe => Op::Arraylength,
         0xbf => Op::Athrow,
+        0xc5 => Op::Multianewarray {
+            index: rest.try_get_u16()?,
+            dimensions: rest.try_get_u8()?,
+        },
         0xc6 => Op::Ifnull {
             branch: rest.try_get_i16()?,
         },
@@ -452,5 +529,5 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         _ => anyhow::bail!("unsupported opcode: 0x{opcode:02x}"),
     };
 
-    Ok((op, bcode.len() - rest.len()))
+    Ok((op, instruction.len() - rest.len()))
 }

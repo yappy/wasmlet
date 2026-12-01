@@ -1,7 +1,12 @@
 use super::*;
 
+mod headless_awt;
+
+pub use headless_awt::load_headless_awt;
+
 const OBJECT: &str = "java/lang/Object";
 const APPLET: &str = "java/applet/Applet";
+const COMPONENT: &str = "java/awt/Component";
 const THREAD: &str = "java/lang/Thread";
 const INTEGER: &str = "java/lang/Integer";
 
@@ -9,9 +14,12 @@ pub fn load_core(jvm: &mut JVM) {
     load_empty_constructor(jvm, OBJECT, None);
     load_empty_constructor(jvm, "java/lang/String", Some(OBJECT));
     load_exceptions(jvm);
+    load_component(jvm);
     load_applet(jvm);
     load_thread(jvm);
     load_integer(jvm);
+    load_string_buffer(jvm);
+    load_random(jvm);
 
     let out = field(
         acc_field::PUBLIC | acc_field::STATIC,
@@ -53,16 +61,43 @@ fn load_empty_constructor(jvm: &mut JVM, class: &str, superclass: Option<&str>) 
     jvm.bind_native(class, "<init>()V", |_, _| Ok(()));
 }
 
+fn load_component(jvm: &mut JVM) {
+    load_class(
+        jvm,
+        COMPONENT,
+        Some(OBJECT),
+        [],
+        [
+            native_method(0, "addKeyListener", "(Ljava/awt/event/KeyListener;)V"),
+            native_method(0, "addMouseListener", "(Ljava/awt/event/MouseListener;)V"),
+            native_method(0, "getSize", "()Ljava/awt/Dimension;"),
+            native_method(0, "createImage", "(II)Ljava/awt/Image;"),
+            native_method(
+                0,
+                "createImage",
+                "(Ljava/awt/image/ImageProducer;)Ljava/awt/Image;",
+            ),
+            native_method(0, "repaint", "()V"),
+        ],
+    );
+}
+
 fn load_applet(jvm: &mut JVM) {
     let signature = "(Ljava/lang/String;)Ljava/lang/String;";
     load_class(
         jvm,
         APPLET,
-        Some(OBJECT),
+        Some(COMPONENT),
         [],
         [
             native_method(0, "<init>", "()V"),
             native_method(0, "getParameter", signature),
+            native_method(0, "getDocumentBase", "()Ljava/net/URL;"),
+            native_method(
+                0,
+                "getImage",
+                "(Ljava/net/URL;Ljava/lang/String;)Ljava/awt/Image;",
+            ),
         ],
     );
     jvm.bind_native(APPLET, "<init>()V", |_, _| Ok(()));
@@ -74,6 +109,91 @@ fn load_applet(jvm: &mut JVM) {
             .transpose()?
             .unwrap_or(0);
         Ok(JavaReturn::One(reference))
+    });
+}
+
+fn load_string_buffer(jvm: &mut JVM) {
+    const BUFFER: &str = "java/lang/StringBuffer";
+    let value = field(acc_field::PRIVATE, "value", "Ljava/lang/String;");
+    let value_key = (Rc::new(BUFFER.into()), value.name_desc.clone());
+    let append_string = "(Ljava/lang/String;)Ljava/lang/StringBuffer;";
+    let append_int = "(I)Ljava/lang/StringBuffer;";
+    load_class(
+        jvm,
+        BUFFER,
+        Some(OBJECT),
+        [value],
+        [
+            native_method(0, "<init>", "()V"),
+            native_method(0, "append", append_string),
+            native_method(0, "append", append_int),
+            native_method(0, "toString", "()Ljava/lang/String;"),
+        ],
+    );
+    jvm.bind_native(BUFFER, "<init>()V", |_, _| Ok(()));
+    for (descriptor, is_int) in [(append_string, false), (append_int, true)] {
+        let key = value_key.clone();
+        jvm.bind_native_return(BUFFER, &format!("append{descriptor}"), move |vm, args| {
+            let buffer = args[0];
+            let reference = vm.instance_field_slots(buffer, &key)?[0];
+            let mut text = if reference == 0 {
+                String::new()
+            } else {
+                vm.get_string(reference)?.to_owned()
+            };
+            if is_int {
+                use std::fmt::Write;
+                write!(&mut text, "{}", args[1] as i32)?;
+            } else if args[1] == 0 {
+                text.push_str("null");
+            } else {
+                text.push_str(vm.get_string(args[1])?);
+            }
+            let new_value = vm.new_string(text)?;
+            vm.instance_field_slots(buffer, &key)?[0] = new_value;
+            Ok(JavaReturn::One(buffer))
+        });
+    }
+    jvm.bind_native_return(BUFFER, "toString()Ljava/lang/String;", move |vm, args| {
+        let reference = vm.instance_field_slots(args[0], &value_key)?[0];
+        let text = if reference == 0 {
+            ""
+        } else {
+            vm.get_string(reference)?
+        };
+        Ok(JavaReturn::One(vm.new_string(text.to_owned())?))
+    });
+}
+
+fn load_random(jvm: &mut JVM) {
+    const RANDOM: &str = "java/util/Random";
+    const MULTIPLIER: u64 = 0x5deece66d;
+    const MASK: u64 = (1 << 48) - 1;
+    let seed = field(acc_field::PRIVATE, "seed", "J");
+    let key = (Rc::new(RANDOM.into()), seed.name_desc.clone());
+    load_class(
+        jvm,
+        RANDOM,
+        Some(OBJECT),
+        [seed],
+        [
+            native_method(0, "<init>", "()V"),
+            native_method(0, "nextInt", "()I"),
+        ],
+    );
+    let seed_key = key.clone();
+    jvm.bind_native(RANDOM, "<init>()V", move |vm, args| {
+        // Distinct heap references give new instances reproducible seeds without a host clock.
+        let seed = u64::from(args[0]) ^ MULTIPLIER;
+        *vm.instance_field_slots(args[0], &seed_key)? = [seed as u32, (seed >> 32) as u32];
+        Ok(())
+    });
+    jvm.bind_native_return(RANDOM, "nextInt()I", move |vm, args| {
+        let slots = vm.instance_field_slots(args[0], &key)?;
+        let seed = u64::from(slots[0]) | u64::from(slots[1]) << 32;
+        let seed = seed.wrapping_mul(MULTIPLIER).wrapping_add(11) & MASK;
+        *slots = [seed as u32, (seed >> 32) as u32];
+        Ok(JavaReturn::One((seed >> 16) as u32))
     });
 }
 
@@ -167,6 +287,7 @@ fn load_exceptions(jvm: &mut JVM) {
             "java/lang/IllegalArgumentException",
         ),
         ("NullPointerException", "java/lang/RuntimeException"),
+        ("NegativeArraySizeException", "java/lang/RuntimeException"),
         ("IndexOutOfBoundsException", "java/lang/RuntimeException"),
         (
             "ArrayIndexOutOfBoundsException",

@@ -12,6 +12,7 @@ use std::{
 
 pub use op::next_op;
 pub use stdlib::load_core as stdlib_load_core;
+pub use stdlib::load_headless_awt as stdlib_load_headless_awt;
 
 pub struct JVM {
     classes: HashMap<String, Rc<JClass>>,
@@ -30,6 +31,7 @@ pub struct JVM {
 enum HeapObject {
     String(Rc<String>),
     ReferenceArray(Vec<u32>),
+    PrimitiveArray(JType, Vec<u32>),
     Instance(Instance),
 }
 
@@ -178,7 +180,7 @@ impl JType {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum JComponentType {
     Boolean,
     Byte,

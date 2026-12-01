@@ -202,7 +202,9 @@ impl JVM {
         match self.object(reference)? {
             HeapObject::Instance(instance) => Ok(Rc::clone(&instance.class)),
             HeapObject::String(_) => self.get_class("java/lang/String"),
-            HeapObject::ReferenceArray(_) => self.get_class("java/lang/Object"),
+            HeapObject::ReferenceArray(_) | HeapObject::PrimitiveArray(..) => {
+                self.get_class("java/lang/Object")
+            }
         }
     }
 
@@ -348,6 +350,10 @@ impl JVM {
         Ok(reference)
     }
 
+    pub(super) fn new_string(&mut self, text: String) -> anyhow::Result<u32> {
+        self.allocate(HeapObject::String(Rc::new(text)))
+    }
+
     pub fn get_string(&self, reference: u32) -> anyhow::Result<&str> {
         match self.object(reference)? {
             HeapObject::String(text) => Ok(text.as_str()),
@@ -366,6 +372,75 @@ impl JVM {
             .map(|arg| self.intern_string(Rc::new(arg.clone())))
             .collect::<anyhow::Result<Vec<_>>>()?;
         self.allocate(HeapObject::ReferenceArray(elements))
+    }
+
+    fn array_length(&mut self, slot: u32) -> anyhow::Result<usize> {
+        usize::try_from(slot as i32)
+            .map_err(|_| self.new_java_exception("java/lang/NegativeArraySizeException"))
+    }
+
+    fn zeroed_slots(count: usize) -> anyhow::Result<Vec<u32>> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(count)?;
+        slots.resize(count, 0);
+        Ok(slots)
+    }
+
+    fn new_primitive_array(&mut self, element: JType, length: usize) -> anyhow::Result<u32> {
+        let count = length
+            .checked_mul(element.slot_count())
+            .context("primitive array slot count overflow")?;
+        self.allocate(HeapObject::PrimitiveArray(
+            element,
+            Self::zeroed_slots(count)?,
+        ))
+    }
+
+    fn new_multi_array(&mut self, array_type: &JType, lengths: &[usize]) -> anyhow::Result<u32> {
+        let (&length, remaining) = lengths.split_first().unwrap();
+        if array_type.array_dim == 1 && !matches!(array_type.ctype, JComponentType::Object(_)) {
+            return self.new_primitive_array(JType::scalar_of(array_type.ctype.clone()), length);
+        }
+        let mut elements = Self::zeroed_slots(length)?;
+        if !remaining.is_empty() {
+            let element = JType::array_of(array_type.ctype.clone(), array_type.array_dim - 1);
+            for reference in &mut elements {
+                *reference = self.new_multi_array(&element, remaining)?;
+            }
+        }
+        self.allocate(HeapObject::ReferenceArray(elements))
+    }
+
+    fn access_array_slot(
+        &mut self,
+        reference: u32,
+        index: u32,
+        component: Option<JComponentType>,
+        store: Option<u32>,
+    ) -> anyhow::Result<u32> {
+        let reference = self.nonnull(reference)?;
+        let object_index = Self::object_index(reference)?;
+        let index = index as usize;
+        let object = self
+            .heap
+            .get_mut(object_index)
+            .context("invalid heap reference")?;
+        let elements = match (object, component) {
+            (HeapObject::ReferenceArray(elements), None) => elements,
+            (HeapObject::PrimitiveArray(element, elements), Some(component))
+                if element.ctype == component =>
+            {
+                elements
+            }
+            _ => anyhow::bail!("array element type does not match instruction"),
+        };
+        let Some(slot) = elements.get_mut(index) else {
+            return Err(self.new_java_exception("java/lang/ArrayIndexOutOfBoundsException"));
+        };
+        if let Some(value) = store {
+            *slot = value;
+        }
+        Ok(*slot)
     }
 
     pub fn bind_native<F>(&mut self, class: &str, method: &str, function: F)
@@ -408,7 +483,61 @@ impl JVM {
             args.len() == Self::argument_slots(&method, true)?,
             "incorrect argument slot count"
         );
-        let mut th = self.new_thread(cls, method, args, true)?;
+        self.queue_entry(cls, method, args, true, defer_spawned_threads)
+    }
+
+    /// Queue class initialization and a constructor. Use the reference once
+    /// the corresponding thread finishes successfully.
+    pub fn construct(
+        &mut self,
+        class: &str,
+        descriptor: &str,
+        args: &[u32],
+    ) -> anyhow::Result<(u32, ThreadId)> {
+        let class = self.get_class(class)?;
+        let method = class.get_method(&format!("<init>{descriptor}"))?;
+        anyhow::ensure!(
+            method.return_slots() == 0 && args.len() + 1 == Self::argument_slots(&method, false)?,
+            "invalid constructor signature or arguments"
+        );
+        let reference = self.new_instance(Rc::clone(&class))?;
+        let locals: Vec<_> = std::iter::once(reference)
+            .chain(args.iter().copied())
+            .collect();
+        let thread = self.queue_entry(class, method, &locals, true, true)?;
+        Ok((reference, thread))
+    }
+
+    /// Queue an instance callback using the receiver's runtime class.
+    pub fn invoke_instance(
+        &mut self,
+        receiver: u32,
+        signature: &str,
+        args: &[u32],
+        defer_spawned_threads: bool,
+    ) -> anyhow::Result<ThreadId> {
+        anyhow::ensure!(!signature.starts_with('<'), "invalid instance callback");
+        let receiver = self.nonnull(receiver)?;
+        let (class, method) = self.resolve_method(self.reference_class(receiver)?, signature)?;
+        anyhow::ensure!(
+            args.len() + 1 == Self::argument_slots(&method, false)?,
+            "incorrect argument slot count"
+        );
+        let locals: Vec<_> = std::iter::once(receiver)
+            .chain(args.iter().copied())
+            .collect();
+        self.queue_entry(class, method, &locals, false, defer_spawned_threads)
+    }
+
+    fn queue_entry(
+        &mut self,
+        class: Rc<JClass>,
+        method: Rc<MethodInfo>,
+        args: &[u32],
+        initialize: bool,
+        defer_spawned_threads: bool,
+    ) -> anyhow::Result<ThreadId> {
+        let mut th = self.new_thread(class, method, args, initialize)?;
         th.deferred_threads = defer_spawned_threads.then(Vec::new);
         let id = th.id;
         self.ready_threads.push_back(th);
@@ -543,6 +672,13 @@ impl JVM {
                     return RunStatus::Finished(th.id, Ok(th.entry_result));
                 }
                 Err(error) => {
+                    let location = th.frames.last().map(|frame| {
+                        (
+                            Rc::clone(&frame.class),
+                            Rc::clone(&frame.method),
+                            frame.instruction_pc,
+                        )
+                    });
                     if let Err(error) = self.handle_thread_error(&mut th, error) {
                         for initializer in th.initializers.drain(..).rev() {
                             self.complete_initialization(
@@ -551,6 +687,13 @@ impl JVM {
                             );
                         }
                         self.publish_deferred_threads(&mut th);
+                        let error = match location {
+                            Some((class, method, pc)) => error.context(format!(
+                                "{}.{} at bytecode {pc}",
+                                class.this_class, method.name_desc
+                            )),
+                            None => error,
+                        };
                         return RunStatus::Finished(th.id, Err(error));
                     }
                 }
@@ -735,38 +878,73 @@ impl JVM {
             };
             let pc = frame.pc;
             frame.instruction_pc = pc;
-            let (op, len) = next_op(code.get(pc as usize..).context("invalid pc")?)?;
+            let (op, len) = op::next_op_at(code, pc as usize)?;
             frame.pc += len as u32;
             // Branch offsets are relative to the opcode, not the following instruction.
             let op = match op {
                 op::Op::Goto { branch } => {
-                    frame.branch(pc, branch)?;
+                    frame.branch(pc, i32::from(branch))?;
                     continue;
                 }
-                op::Op::IfIcmpge { branch } | op::Op::IfIcmple { branch } => {
+                op::Op::IfIcmpeq { branch }
+                | op::Op::IfIcmpne { branch }
+                | op::Op::IfIcmplt { branch }
+                | op::Op::IfIcmpge { branch }
+                | op::Op::IfIcmpgt { branch }
+                | op::Op::IfIcmple { branch } => {
                     let right = frame.pop(stack)? as i32;
                     let left = frame.pop(stack)? as i32;
                     let take = match op {
+                        op::Op::IfIcmpeq { .. } => left == right,
+                        op::Op::IfIcmpne { .. } => left != right,
+                        op::Op::IfIcmplt { .. } => left < right,
                         op::Op::IfIcmpge { .. } => left >= right,
+                        op::Op::IfIcmpgt { .. } => left > right,
                         _ => left <= right,
                     };
                     if take {
-                        frame.branch(pc, branch)?;
+                        frame.branch(pc, i32::from(branch))?;
                     }
                     continue;
                 }
                 op::Op::Ifnull { branch } | op::Op::Ifnonnull { branch } => {
                     let reference = frame.pop(stack)?;
                     if (reference == 0) == matches!(op, op::Op::Ifnull { .. }) {
-                        frame.branch(pc, branch)?;
+                        frame.branch(pc, i32::from(branch))?;
                     }
                     continue;
                 }
-                op::Op::Ifgt { branch } | op::Op::Ifle { branch } => {
+                op::Op::Ifeq { branch }
+                | op::Op::Ifne { branch }
+                | op::Op::Iflt { branch }
+                | op::Op::Ifge { branch }
+                | op::Op::Ifgt { branch }
+                | op::Op::Ifle { branch } => {
                     let value = frame.pop(stack)? as i32;
-                    if (value > 0) == matches!(op, op::Op::Ifgt { .. }) {
-                        frame.branch(pc, branch)?;
+                    let take = match op {
+                        op::Op::Ifeq { .. } => value == 0,
+                        op::Op::Ifne { .. } => value != 0,
+                        op::Op::Iflt { .. } => value < 0,
+                        op::Op::Ifge { .. } => value >= 0,
+                        op::Op::Ifgt { .. } => value > 0,
+                        _ => value <= 0,
+                    };
+                    if take {
+                        frame.branch(pc, i32::from(branch))?;
                     }
+                    continue;
+                }
+                op::Op::Lookupswitch {
+                    default,
+                    match_offsets,
+                    ..
+                } => {
+                    let key = frame.pop(stack)? as i32;
+                    let offset = match_offsets
+                        .iter()
+                        .find_map(|&(value, offset)| (key == value).then_some(offset))
+                        .unwrap_or(default);
+                    frame.branch(pc, offset)?;
                     continue;
                 }
                 op => op,
@@ -973,14 +1151,22 @@ impl JVM {
                 frame.pop(stack)?;
                 ExecOpResult::Continue
             }
-            Op::Iadd | Op::Isub => {
+            Op::Iadd | Op::Isub | Op::Imul => {
                 let right = frame.pop(stack)?;
                 let left = frame.pop(stack)?;
                 let value = match op {
                     Op::Iadd => left.wrapping_add(right),
+                    Op::Imul => left.wrapping_mul(right),
                     _ => left.wrapping_sub(right),
                 };
                 frame.push(stack, value)?;
+                ExecOpResult::Continue
+            }
+            Op::I2L => {
+                let value = frame.pop(stack)? as i32;
+                for slot in wide_slots(i64::from(value) as u64) {
+                    frame.push(stack, slot)?;
+                }
                 ExecOpResult::Continue
             }
             Op::Iload0
@@ -990,8 +1176,11 @@ impl JVM {
             | Op::Aload0
             | Op::Aload1
             | Op::Aload2
-            | Op::Aload3 => {
+            | Op::Aload3
+            | Op::Iload { .. }
+            | Op::Aload { .. } => {
                 let index = match op {
+                    Op::Iload { index } | Op::Aload { index } => u32::from(index),
                     Op::Iload1 | Op::Aload1 => 1,
                     Op::Iload2 | Op::Aload2 => 2,
                     Op::Iload3 | Op::Aload3 => 3,
@@ -1008,8 +1197,11 @@ impl JVM {
             | Op::Astore0
             | Op::Astore1
             | Op::Astore2
-            | Op::Astore3 => {
+            | Op::Astore3
+            | Op::Istore { .. }
+            | Op::Astore { .. } => {
                 let index = match op {
+                    Op::Istore { index } | Op::Astore { index } => u32::from(index),
                     Op::Istore1 | Op::Astore1 => 1,
                     Op::Istore2 | Op::Astore2 => 2,
                     Op::Istore3 | Op::Astore3 => 3,
@@ -1026,22 +1218,83 @@ impl JVM {
             }
             Op::Arraylength => {
                 let reference = self.nonnull(frame.pop(stack)?)?;
-                let HeapObject::ReferenceArray(elements) = self.object(reference)? else {
-                    anyhow::bail!("reference is not an array");
+                let length = match self.object(reference)? {
+                    HeapObject::ReferenceArray(elements) => elements.len(),
+                    HeapObject::PrimitiveArray(element, elements) => {
+                        elements.len() / element.slot_count()
+                    }
+                    _ => anyhow::bail!("reference is not an array"),
                 };
-                frame.push(stack, u32::try_from(elements.len())?)?;
+                frame.push(stack, u32::try_from(length)?)?;
                 ExecOpResult::Continue
             }
-            Op::Aaload => {
-                let index = frame.pop(stack)? as i32;
-                let reference = self.nonnull(frame.pop(stack)?)?;
-                let HeapObject::ReferenceArray(elements) = self.object(reference)? else {
-                    anyhow::bail!("reference is not a reference array");
+            Op::Aaload | Op::Iaload | Op::Saload => {
+                let index = frame.pop(stack)?;
+                let reference = frame.pop(stack)?;
+                let component = match op {
+                    Op::Iaload => Some(JComponentType::Int),
+                    Op::Saload => Some(JComponentType::Short),
+                    _ => None,
                 };
-                let Some(&value) = elements.get(index as usize) else {
-                    return Err(self.new_java_exception("java/lang/ArrayIndexOutOfBoundsException"));
-                };
+                let value = self.access_array_slot(reference, index, component, None)?;
                 frame.push(stack, value)?;
+                ExecOpResult::Continue
+            }
+            Op::Aastore | Op::Iastore | Op::Sastore => {
+                let value = frame.pop(stack)?;
+                let index = frame.pop(stack)?;
+                let reference = frame.pop(stack)?;
+                let component = match op {
+                    Op::Iastore => Some(JComponentType::Int),
+                    Op::Sastore => Some(JComponentType::Short),
+                    _ => None,
+                };
+                let value = if matches!(op, Op::Sastore) {
+                    i32::from(value as i16) as u32
+                } else {
+                    value
+                };
+                self.access_array_slot(reference, index, component, Some(value))?;
+                ExecOpResult::Continue
+            }
+            Op::Anewarray { index } => {
+                cls.constant_pool.get_class(index)?;
+                let length = self.array_length(frame.pop(stack)?)?;
+                let reference =
+                    self.allocate(HeapObject::ReferenceArray(Self::zeroed_slots(length)?))?;
+                frame.push(stack, reference)?;
+                ExecOpResult::Continue
+            }
+            Op::Newarray { atype } => {
+                let component = match atype {
+                    4 => JComponentType::Boolean,
+                    5 => JComponentType::Char,
+                    6 => JComponentType::Float,
+                    7 => JComponentType::Double,
+                    8 => JComponentType::Byte,
+                    9 => JComponentType::Short,
+                    10 => JComponentType::Int,
+                    11 => JComponentType::Long,
+                    _ => anyhow::bail!("invalid newarray element type {atype}"),
+                };
+                let length = self.array_length(frame.pop(stack)?)?;
+                let reference = self.new_primitive_array(JType::scalar_of(component), length)?;
+                frame.push(stack, reference)?;
+                ExecOpResult::Continue
+            }
+            Op::Multianewarray { index, dimensions } => {
+                let array_type = desc::parse_field_desc(&cls.constant_pool.get_class(index)?)?;
+                let count = usize::from(dimensions);
+                anyhow::ensure!(
+                    count != 0 && count <= array_type.array_dim,
+                    "invalid multianewarray dimensions"
+                );
+                let mut lengths = vec![0; count];
+                for length in lengths.iter_mut().rev() {
+                    *length = self.array_length(frame.pop(stack)?)?;
+                }
+                let reference = self.new_multi_array(&array_type, &lengths)?;
+                frame.push(stack, reference)?;
                 ExecOpResult::Continue
             }
             Op::New { index } => {
@@ -1180,7 +1433,7 @@ impl JStackFrame {
         Ok(stack[(self.range.start + self.sp - 1) as usize])
     }
 
-    fn branch(&mut self, pc: u32, offset: i16) -> anyhow::Result<()> {
+    fn branch(&mut self, pc: u32, offset: i32) -> anyhow::Result<()> {
         let target = i64::from(pc) + i64::from(offset);
         let MethodBody::Java(code) = &self.method.method_body else {
             anyhow::bail!("no Java code");
@@ -1369,6 +1622,53 @@ mod tests {
         assert_eq!(frame.class.this_class.as_str(), "MasaoConstruction");
         assert_eq!(frame.method.name_desc, "init_j()V");
         assert_eq!(frame.pc, 0);
+    }
+
+    #[test]
+    fn original_masao_runs_a_headless_title_loop() {
+        use std::{cell::Cell, time::Duration};
+
+        let mut vm = JVM::new();
+        stdlib::load_core(&mut vm);
+        let title_drawn = Rc::new(Cell::new(false));
+        let repaints = Rc::new(Cell::new(0));
+        let drawn = Rc::clone(&title_drawn);
+        let repaint_count = Rc::clone(&repaints);
+        stdlib::load_headless_awt(&mut vm, 512, 320, move |message| {
+            if message.starts_with("java/awt/Graphics.drawImage(") {
+                drawn.set(true);
+            }
+            if message == "java/awt/Component.repaint()V" {
+                assert!(
+                    drawn.get(),
+                    "the title must be drawn before the first repaint"
+                );
+                repaint_count.set(repaint_count.get() + 1);
+            }
+        });
+        vm.set_applet_parameter("filename_title", "title.gif");
+        for bytes in crate::res::MC_CLASS_FILES {
+            vm.load_class(bytes).unwrap();
+        }
+        let (applet, constructor) = vm.construct("MasaoConstruction", "()V", &[]).unwrap();
+        assert_eq!(run_entry(&mut vm, constructor).unwrap(), JavaReturn::Void);
+        for signature in ["init()V", "start()V"] {
+            let callback = vm.invoke_instance(applet, signature, &[], true).unwrap();
+            assert_eq!(run_entry(&mut vm, callback).unwrap(), JavaReturn::Void);
+        }
+
+        let mut now = Duration::ZERO;
+        for _ in 0..4_096 {
+            match vm.tick(|| now, 10_000) {
+                RunStatus::Ready => {}
+                RunStatus::WaitingUntil(deadline) => now = deadline,
+                status => panic!("unexpected scheduler status: {status:?}"),
+            }
+            if repaints.get() == 3 {
+                return;
+            }
+        }
+        panic!("title loop did not repaint three times");
     }
 
     fn run_masao_startup(start: bool, parameter: Option<&str>) -> (JVM, Vec<u32>) {

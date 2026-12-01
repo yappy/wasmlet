@@ -1,84 +1,96 @@
-use vm::jvm::{self, RunStatus};
+use std::time::{Duration, Instant};
+use vm::jvm::{self, JVM, RunStatus, ThreadId};
 
 #[path = "../../fixtures/class_files.rs"]
 mod res;
 
-#[allow(dead_code)]
-fn test_dump_method(vm: &jvm::JVM, cls: &str, method: &str) -> anyhow::Result<()> {
-    let main_class = vm.get_class(cls)?;
-    let method = main_class.get_method(method)?;
-    println!("{method:?}");
+const MASAO_RUN_DURATION: Duration = Duration::from_secs(5);
 
-    let code = match &method.method_body {
-        jvm::MethodBody::None => {
-            println!("no code");
-            return Ok(());
-        }
-        jvm::MethodBody::Native(_func) => {
-            println!("native call");
-            return Ok(());
-        }
-        jvm::MethodBody::Java(code) => &code.code,
-    };
-
-    let mut pc: &[u8] = code;
-    let mut ind = 0;
-    while !pc.is_empty() {
-        let (op, len) = jvm::next_op(pc)?;
-        println!("[{ind:02}] {op:?}");
-        ind += 1;
-        pc = &pc[len..];
-    }
-
-    Ok(())
-}
-
-fn run_main(vm: &mut jvm::JVM, cls: &str, args: &[String]) -> anyhow::Result<()> {
-    let main_class = vm.get_class(cls)?;
-    let method = main_class.get_method("main([Ljava/lang/String;)V")?;
-    println!("Invoke {cls}.main(String[] args)");
-
-    let args = vm.string_array(args)?;
-    vm.invoke_static(main_class, method, &[args], false)?;
-    let start = std::time::Instant::now();
-    let now = || start.elapsed();
+fn run_until(
+    vm: &mut JVM,
+    clock: Instant,
+    entry: Option<ThreadId>,
+    time_limit: Option<Duration>,
+) -> anyhow::Result<()> {
+    let now = || clock.elapsed();
     loop {
+        if time_limit.is_some_and(|limit| now() >= limit) {
+            println!("testrun time limit reached");
+            return Ok(());
+        }
         match vm.tick(now, 10_000) {
             RunStatus::Ready => {}
             RunStatus::WaitingUntil(deadline) => {
-                std::thread::sleep(deadline.saturating_sub(now()));
+                let wake_at = time_limit.map_or(deadline, |limit| limit.min(deadline));
+                std::thread::sleep(wake_at.saturating_sub(now()));
             }
             RunStatus::Blocked => {
                 anyhow::bail!("all Java threads are blocked on class initialization")
             }
-            RunStatus::Idle => return Ok(()),
+            RunStatus::Idle => {
+                anyhow::ensure!(entry.is_none(), "Java callback did not finish");
+                return Ok(());
+            }
             RunStatus::Finished(thread, result) => {
                 result.map_err(|error| error.context(format!("Java thread {thread:?} failed")))?;
+                if entry == Some(thread) {
+                    return Ok(());
+                }
             }
         }
     }
 }
 
-fn main() -> anyhow::Result<()> {
-    let mut jvm = jvm::JVM::new();
-    jvm::stdlib_load_core(&mut jvm);
-
+fn run_masao(jvm: &mut JVM) -> anyhow::Result<()> {
+    jvm::stdlib_load_headless_awt(jvm, 512, 320, |message| println!("[AWT] {message}"));
     for bin in res::MC_CLASS_FILES {
         jvm.load_class(bin)?;
     }
+    for (name, value) in [
+        ("filename_pattern", "pattern.gif"),
+        ("filename_title", "title.gif"),
+        ("filename_ending", "ending.gif"),
+        ("filename_gameover", "gameover.gif"),
+    ] {
+        jvm.set_applet_parameter(name, value);
+    }
+
+    let clock = Instant::now();
+    println!("Invoke MasaoConstruction.<init>()");
+    let (applet, constructor) = jvm.construct("MasaoConstruction", "()V", &[])?;
+    run_until(jvm, clock, Some(constructor), None)?;
+    for signature in ["init()V", "start()V"] {
+        println!("Invoke MasaoConstruction.{signature}");
+        let callback = jvm.invoke_instance(applet, signature, &[], true)?;
+        run_until(jvm, clock, Some(callback), None)?;
+    }
+    run_until(jvm, clock, None, Some(clock.elapsed() + MASAO_RUN_DURATION))
+}
+
+fn run_hello(jvm: &mut JVM, args: &[String]) -> anyhow::Result<()> {
     for bin in res::SAMPLE_CLASS_FILES {
         jvm.load_class(bin)?;
     }
-
-    //test_dump_method(&jvm, "MasaoConstruction", "<init>()V")?;
-    //test_dump_method(&jvm, "Hello", "main([Ljava/lang/String;)V")?;
-
     jvm.bind_native("Hello", "println(Ljava/lang/String;)V", |vm, args| {
         println!("{}", vm.get_string(args[0])?);
         Ok(())
     });
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    run_main(&mut jvm, "Hello", &args)?;
+    let class = jvm.get_class("Hello")?;
+    let method = class.get_method("main([Ljava/lang/String;)V")?;
+    let args = jvm.string_array(args)?;
+    println!("Invoke Hello.main(String[] args)");
+    jvm.invoke_static(class, method, &[args], false)?;
+    run_until(jvm, Instant::now(), None, None)
+}
 
-    Ok(())
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut jvm = JVM::new();
+    jvm::stdlib_load_core(&mut jvm);
+
+    match args.as_slice() {
+        [] => run_masao(&mut jvm),
+        [flag, args @ ..] if flag == "--hello" => run_hello(&mut jvm, args),
+        _ => anyhow::bail!("usage: testrun [--hello [args...]]"),
+    }
 }
