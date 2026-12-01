@@ -1,6 +1,6 @@
-use crate::jvm::RunStatus;
+use vm::jvm::{self, RunStatus};
 
-mod jvm;
+#[path = "../../fixtures/class_files.rs"]
 mod res;
 
 #[allow(dead_code)]

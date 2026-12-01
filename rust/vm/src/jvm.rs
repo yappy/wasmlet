@@ -349,7 +349,7 @@ pub struct FieldInfo {
     constant_value: Option<JValue>,
 
     // parsed
-    pub jtype: JType,
+    jtype: JType,
 }
 
 type NativeFunc = Box<dyn FnMut(/* TODO */)>;
@@ -383,8 +383,8 @@ pub struct MethodInfo {
     pub method_body: MethodBody,
 
     // parsed
-    pub ret_type: Option<JType>,
-    pub param_types: Vec<JType>,
+    ret_type: Option<JType>,
+    param_types: Vec<JType>,
 }
 
 #[derive(Debug)]

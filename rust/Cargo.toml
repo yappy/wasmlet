@@ -1,0 +1,3 @@
+[workspace]
+members = ["vm", "testrun", "rsmasao"]
+resolver = "3"
