@@ -12,7 +12,9 @@ use std::{
 
 pub use op::next_op;
 pub use stdlib::load_core as stdlib_load_core;
-pub use stdlib::load_headless_awt as stdlib_load_headless_awt;
+pub use stdlib::{
+    AwtEvent, AwtHost, AwtImageSource, AwtListener, AwtObject, AwtRect, AwtSize, load_awt,
+};
 
 pub struct JVM {
     classes: HashMap<String, Rc<JClass>>,

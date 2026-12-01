@@ -1,8 +1,10 @@
 use super::*;
 
-mod headless_awt;
+mod awt;
 
-pub use headless_awt::load_headless_awt;
+pub use awt::{
+    AwtEvent, AwtHost, AwtImageSource, AwtListener, AwtObject, AwtRect, AwtSize, load_awt,
+};
 
 const OBJECT: &str = "java/lang/Object";
 const APPLET: &str = "java/applet/Applet";

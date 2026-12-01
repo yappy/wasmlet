@@ -176,6 +176,18 @@ impl JVM {
             .context("invalid heap reference")
     }
 
+    pub(super) fn int_array_mut(&mut self, reference: u32) -> anyhow::Result<&mut [u32]> {
+        let index = Self::object_index(reference)?;
+        match self.heap.get_mut(index) {
+            Some(HeapObject::PrimitiveArray(element, slots))
+                if element.ctype == JComponentType::Int =>
+            {
+                Ok(slots)
+            }
+            _ => anyhow::bail!("reference is not an int array"),
+        }
+    }
+
     fn class_hierarchy(&self, mut class: Rc<JClass>) -> anyhow::Result<Vec<Rc<JClass>>> {
         let mut hierarchy = Vec::new();
         loop {
@@ -1628,24 +1640,109 @@ mod tests {
     fn original_masao_runs_a_headless_title_loop() {
         use std::{cell::Cell, time::Duration};
 
+        struct TestAwt {
+            title: Option<AwtObject>,
+            title_drawn: bool,
+            sprites: usize,
+            repaints: Rc<Cell<usize>>,
+        }
+
+        impl AwtHost for TestAwt {
+            fn component_size(&mut self, _: AwtObject) -> anyhow::Result<AwtSize> {
+                Ok(AwtSize {
+                    width: 512,
+                    height: 320,
+                })
+            }
+
+            fn document_base(&mut self, _: AwtObject) -> anyhow::Result<Option<String>> {
+                Ok(Some("https://example.test/".to_owned()))
+            }
+
+            fn event(&mut self, event: AwtEvent<'_>) -> anyhow::Result<()> {
+                match event {
+                    AwtEvent::CreateImage {
+                        image,
+                        source:
+                            AwtImageSource::File {
+                                base,
+                                filename: Some("title.gif"),
+                            },
+                    } => {
+                        assert_eq!(base, Some("https://example.test/"));
+                        self.title = Some(image);
+                    }
+                    AwtEvent::CreateImage {
+                        source: AwtImageSource::Argb { size, pixels },
+                        ..
+                    } => {
+                        assert_eq!(
+                            size,
+                            AwtSize {
+                                width: 32,
+                                height: 32
+                            }
+                        );
+                        assert_eq!(pixels, &[0xff123456; 1024]);
+                        self.sprites += 1;
+                    }
+                    AwtEvent::Repaint { .. } => {
+                        assert!(
+                            self.title_drawn,
+                            "the title must be drawn before the first repaint"
+                        );
+                        assert!(self.sprites > 0, "sprite pixels must reach the host");
+                        self.repaints.set(self.repaints.get() + 1);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+
+            fn draw_image(
+                &mut self,
+                _: AwtObject,
+                image: Option<AwtObject>,
+                x: i32,
+                y: i32,
+            ) -> anyhow::Result<bool> {
+                assert_eq!((x, y), (0, 0));
+                assert!(image.is_some());
+                assert_eq!(image, self.title);
+                self.title_drawn = true;
+                Ok(true)
+            }
+
+            fn grab_pixels(
+                &mut self,
+                _: AwtObject,
+                rect: AwtRect,
+            ) -> anyhow::Result<Option<Vec<u32>>> {
+                assert_eq!((rect.x, rect.y), (0, 0));
+                assert_eq!(
+                    rect.size,
+                    AwtSize {
+                        width: 320,
+                        height: 800
+                    }
+                );
+                Ok(Some(vec![0xff123456; rect.size.pixel_count()?]))
+            }
+        }
+
         let mut vm = JVM::new();
         stdlib::load_core(&mut vm);
-        let title_drawn = Rc::new(Cell::new(false));
         let repaints = Rc::new(Cell::new(0));
-        let drawn = Rc::clone(&title_drawn);
-        let repaint_count = Rc::clone(&repaints);
-        stdlib::load_headless_awt(&mut vm, 512, 320, move |message| {
-            if message.starts_with("java/awt/Graphics.drawImage(") {
-                drawn.set(true);
-            }
-            if message == "java/awt/Component.repaint()V" {
-                assert!(
-                    drawn.get(),
-                    "the title must be drawn before the first repaint"
-                );
-                repaint_count.set(repaint_count.get() + 1);
-            }
-        });
+        load_awt(
+            &mut vm,
+            TestAwt {
+                title: None,
+                title_drawn: false,
+                sprites: 0,
+                repaints: Rc::clone(&repaints),
+            },
+        )
+        .unwrap();
         vm.set_applet_parameter("filename_title", "title.gif");
         for bytes in crate::res::MC_CLASS_FILES {
             vm.load_class(bytes).unwrap();

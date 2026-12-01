@@ -6,7 +6,7 @@ The Rust workspace is in `rust/`.
 | --- | --- |
 | `vm` | Java bytecode interpreter library |
 | `testrun` | Command-line runner for the original `MasaoConstruction` applet |
-| `rsmasao` | Browser-facing `cdylib` that exposes VM creation and class loading through `wasm-bindgen` |
+| `rsmasao` | Browser-facing `cdylib` that exposes VM creation, class loading, and AWT host registration through `wasm-bindgen` |
 
 From the repository root, enter the workspace to run the Rust tests and launch the applet.
 
@@ -17,6 +17,8 @@ cargo run --locked -p testrun
 ```
 
 The runner logs AWT calls to the terminal. It uses a 512×320 dummy display and blank images, and the applet waits at the title screen without input. The runner exits automatically five seconds after the applet's `start()` callback returns. To run the `Hello` sample, use `cargo run --locked -p testrun -- --hello one two`.
+
+Rust hosts install an `AwtHost` with `vm::jvm::load_awt` after loading the core classes. Browser hosts pass an `AwtCallbacks` object to `Vm.setAwtHost` once per VM. The callbacks are synchronous, so load browser assets in advance and queue repaint work for after the VM yields. The browser API currently exposes VM creation, class loading, and callback registration.
 
 Build the Wasm library from the same workspace.
 

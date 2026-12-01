@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 use vm::jvm::{self, JVM, RunStatus, ThreadId};
 
+mod console_awt;
+
 #[path = "../../fixtures/class_files.rs"]
 mod res;
 
@@ -42,7 +44,7 @@ fn run_until(
 }
 
 fn run_masao(jvm: &mut JVM) -> anyhow::Result<()> {
-    jvm::stdlib_load_headless_awt(jvm, 512, 320, |message| println!("[AWT] {message}"));
+    jvm::load_awt(jvm, console_awt::ConsoleAwt)?;
     for bin in res::MC_CLASS_FILES {
         jvm.load_class(bin)?;
     }

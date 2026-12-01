@@ -1,0 +1,94 @@
+use anyhow::Result;
+use vm::jvm::{AwtEvent, AwtHost, AwtImageSource, AwtListener, AwtObject, AwtRect, AwtSize};
+
+pub struct ConsoleAwt;
+
+impl AwtHost for ConsoleAwt {
+    fn component_size(&mut self, _: AwtObject) -> Result<AwtSize> {
+        let size = AwtSize {
+            width: 512,
+            height: 320,
+        };
+        println!(
+            "[AWT] java/awt/Component.getSize() -> {}x{}",
+            size.width, size.height
+        );
+        Ok(size)
+    }
+
+    fn document_base(&mut self, _: AwtObject) -> Result<Option<String>> {
+        println!("[AWT] java/applet/Applet.getDocumentBase()");
+        Ok(Some("file:///".into()))
+    }
+
+    fn event(&mut self, event: AwtEvent<'_>) -> Result<()> {
+        match event {
+            AwtEvent::CreateImage {
+                source: AwtImageSource::File { filename, .. },
+                ..
+            } => {
+                println!(
+                    "[AWT] java/applet/Applet.getImage({})",
+                    filename.unwrap_or("<null>")
+                );
+            }
+            AwtEvent::CreateImage {
+                source: AwtImageSource::Blank(size),
+                ..
+            } => {
+                println!(
+                    "[AWT] java/awt/Component.createImage({}x{})",
+                    size.width, size.height
+                );
+            }
+            AwtEvent::CreateImage {
+                source: AwtImageSource::Argb { size, .. },
+                ..
+            } => {
+                println!(
+                    "[AWT] java/awt/Component.createImage({}x{} ARGB)",
+                    size.width, size.height
+                );
+            }
+            AwtEvent::GetGraphics { .. } => println!("[AWT] java/awt/Image.getGraphics()"),
+            AwtEvent::SetColor { rgb: [r, g, b], .. } => {
+                println!("[AWT] java/awt/Graphics.setColor({r}, {g}, {b})");
+            }
+            AwtEvent::FillRect { rect, .. } => println!(
+                "[AWT] java/awt/Graphics.fillRect({}, {}, {}, {})",
+                rect.x, rect.y, rect.size.width, rect.size.height,
+            ),
+            AwtEvent::AddListener { kind, .. } => {
+                let method = match kind {
+                    AwtListener::Key => "addKeyListener",
+                    AwtListener::Mouse => "addMouseListener",
+                };
+                println!("[AWT] java/awt/Component.{method}()");
+            }
+            AwtEvent::TrackImage { id, .. } => {
+                println!("[AWT] java/awt/MediaTracker.addImage(id={id})")
+            }
+            AwtEvent::WaitForImages { id, .. } => {
+                println!("[AWT] java/awt/MediaTracker.waitForID({id})")
+            }
+            AwtEvent::Repaint { .. } => println!("[AWT] java/awt/Component.repaint()V"),
+        }
+        Ok(())
+    }
+
+    fn draw_image(
+        &mut self,
+        _: AwtObject,
+        image: Option<AwtObject>,
+        x: i32,
+        y: i32,
+    ) -> Result<bool> {
+        println!("[AWT] java/awt/Graphics.drawImage(x={x}, y={y})");
+        Ok(image.is_some())
+    }
+
+    fn grab_pixels(&mut self, _: AwtObject, rect: AwtRect) -> Result<Option<Vec<u32>>> {
+        println!("[AWT] java/awt/image/PixelGrabber.grabPixels() -> blank image");
+        Ok(Some(vec![0; rect.size.pixel_count()?]))
+    }
+}
