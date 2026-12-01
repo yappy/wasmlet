@@ -617,6 +617,7 @@ fn parse_attribute_constant_value(mut p: &[u8], cp: &ConstantPool) -> anyhow::Re
         &ConstInfo::Float { bytes } => JValue::Float(bytes),
         &ConstInfo::Double { bytes } => JValue::Double(bytes),
         &ConstInfo::Integer { bytes } => JValue::Int(bytes),
+        ConstInfo::String { string } => JValue::String(Rc::clone(string)),
         _ => anyhow::bail!("invalid constant type"),
     };
 

@@ -346,18 +346,48 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
     let op = match opcode {
         0x00 => Op::Nop,
         0x01 => Op::AconstNull,
+        0x02 => Op::IconstM1,
         0x03 => Op::Iconst0,
+        0x04 => Op::Iconst1,
+        0x05 => Op::Iconst2,
+        0x06 => Op::Iconst3,
+        0x07 => Op::Iconst4,
+        0x08 => Op::Iconst5,
         0x10 => Op::Bipush {
             byte: rest.try_get_u8().context("invalid op")?,
+        },
+        0x11 => Op::Sipush {
+            bytes: rest.try_get_u16().context("invalid op")?,
         },
         0x12 => Op::Ldc {
             index: rest.try_get_u8().context("invalid op")?,
         },
+        0x13 => Op::LdcW {
+            index: rest.try_get_u16()?,
+        },
+        0x14 => Op::Ldc2W {
+            index: rest.try_get_u16()?,
+        },
+        0x1a => Op::Iload0,
         0x1b => Op::Iload1,
+        0x1c => Op::Iload2,
+        0x1d => Op::Iload3,
         0x2a => Op::Aload0,
+        0x2b => Op::Aload1,
+        0x2c => Op::Aload2,
+        0x2d => Op::Aload3,
         0x32 => Op::Aaload,
+        0x3b => Op::Istore0,
         0x3c => Op::Istore1,
+        0x3d => Op::Istore2,
+        0x3e => Op::Istore3,
+        0x4b => Op::Astore0,
+        0x4c => Op::Astore1,
+        0x4d => Op::Astore2,
+        0x4e => Op::Astore3,
+        0x57 => Op::Pop,
         0x59 => Op::Dup,
+        0x60 => Op::Iadd,
         0x84 => Op::Iinc {
             index: rest.try_get_u8().context("invalid op")?,
             constant: rest.try_get_i8().context("invalid op")?,
@@ -365,12 +395,23 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         0xa2 => Op::IfIcmpge {
             branch: rest.try_get_i16().context("invalid op")?,
         },
+        0xa4 => Op::IfIcmple {
+            branch: rest.try_get_i16()?,
+        },
         0xa7 => Op::Goto {
             branch: rest.try_get_i16().context("invalid op")?,
         },
+        0xac => Op::Ireturn,
+        0xad => Op::Lreturn,
+        0xae => Op::Freturn,
+        0xaf => Op::Dreturn,
+        0xb0 => Op::Areturn,
         0xb1 => Op::Return,
         0xb2 => Op::GetStatic {
             index: rest.try_get_u16().context("invalid op")?,
+        },
+        0xb3 => Op::PutStatic {
+            index: rest.try_get_u16()?,
         },
         0xb4 => Op::GetField {
             index: rest.try_get_u16().context("invalid op")?,
@@ -394,6 +435,13 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
             index: rest.try_get_u16().context("invalid op")?,
         },
         0xbe => Op::Arraylength,
+        0xbf => Op::Athrow,
+        0xc6 => Op::Ifnull {
+            branch: rest.try_get_i16()?,
+        },
+        0xc7 => Op::Ifnonnull {
+            branch: rest.try_get_i16()?,
+        },
         _ => anyhow::bail!("unsupported opcode: 0x{opcode:02x}"),
     };
 

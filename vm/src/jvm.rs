@@ -16,6 +16,7 @@ pub struct JVM {
     strings: HashMap<Rc<String>, u32>,
     heap: Vec<HeapObject>,
     native_methods: HashMap<(String, String), NativeBinding>,
+    applet_parameters: HashMap<String, Rc<String>>,
 }
 
 enum HeapObject {
@@ -32,12 +33,31 @@ struct Instance {
 
 type InstanceFieldKey = (Rc<String>, String);
 
-type NativeBinding = Rc<dyn Fn(&mut JVM, &[u32]) -> anyhow::Result<()>>;
+type NativeBinding = Rc<dyn Fn(&mut JVM, &[u32]) -> anyhow::Result<JavaReturn>>;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum JavaReturn {
+    #[default]
+    Void,
+    One(u32),
+    Two([u32; 2]),
+}
+
+impl JavaReturn {
+    fn slots(&self) -> &[u32] {
+        match self {
+            Self::Void => &[],
+            Self::One(slot) => std::slice::from_ref(slot),
+            Self::Two(slots) => slots,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct JThreadContext {
     stack: Vec<u32>,
     frames: Vec<JStackFrame>,
+    native_entry_result: JavaReturn,
 }
 
 impl JThreadContext {
@@ -51,6 +71,7 @@ impl Default for JThreadContext {
         Self {
             stack: Vec::with_capacity(Self::DEFAULT_STACK as usize),
             frames: Vec::with_capacity(Self::DEFAULT_FRAME as usize),
+            native_entry_result: JavaReturn::Void,
         }
     }
 }
@@ -63,19 +84,19 @@ struct JStackFrame {
     sp: u32,
     /// Program counter.
     pc: u32,
+    /// Opcode address, retained while a callee runs.
+    instruction_pc: u32,
     class: Rc<JClass>,
     method: Rc<MethodInfo>,
 }
 
 #[derive(Debug, Clone)]
 pub enum JValue {
-    Invalid,
-    Null,
     Int(i32),
     Long(i64),
     Float(f32),
     Double(f64),
-    //Ref(Rc<JValue>),
+    String(Rc<String>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -105,11 +126,16 @@ impl JType {
         Self { array_dim, ctype }
     }
 
-    pub fn to_default_value(&self) -> JValue {
-        if self.array_dim > 0 {
-            JValue::Null
-        } else {
-            self.ctype.to_default_value()
+    fn narrow_field_slot(&self, value: u32) -> u32 {
+        if self.array_dim != 0 {
+            return value;
+        }
+        match self.ctype {
+            JComponentType::Boolean => value & 1,
+            JComponentType::Byte => i32::from(value as i8) as u32,
+            JComponentType::Char => u32::from(value as u16),
+            JComponentType::Short => i32::from(value as i16) as u32,
+            _ => value,
         }
     }
 }
@@ -125,18 +151,6 @@ enum JComponentType {
     Float,
     Double,
     Object(String),
-}
-
-impl JComponentType {
-    pub fn to_default_value(&self) -> JValue {
-        match self {
-            Self::Boolean | Self::Byte | Self::Char | Self::Short | Self::Int => JValue::Int(0),
-            Self::Long => JValue::Long(0),
-            Self::Float => JValue::Float(0.0),
-            Self::Double => JValue::Double(0.0),
-            Self::Object(_) => JValue::Null,
-        }
-    }
 }
 
 #[allow(dead_code)]
@@ -224,8 +238,17 @@ pub struct JClass {
 
 #[derive(Default)]
 struct JClassRuntimeInfo {
-    pub initialized: bool,
-    pub static_fields: HashMap<String, JValue>,
+    initialization: Initialization,
+    static_fields: HashMap<String, [u32; 2]>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Initialization {
+    #[default]
+    Pending,
+    Running,
+    Done,
+    Failed,
 }
 
 #[derive(Debug)]
