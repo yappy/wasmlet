@@ -97,12 +97,8 @@ fn run_static(
 ) -> anyhow::Result<JavaReturn> {
     let class = vm.get_class(class)?;
     let method = class.get_method(signature)?;
-    let mut thread = JThreadContext::default();
-    vm.invoke_static(&mut thread, class, method, args)?;
-    let result = vm.run(&mut thread);
-    assert!(thread.frames.is_empty());
-    assert!(thread.stack.is_empty());
-    result
+    let id = vm.invoke_static(class, method, args, false)?;
+    super::tests::run_entry(vm, id)
 }
 
 #[test]
@@ -307,4 +303,144 @@ fn returns_two_slot_values_through_java_calls() {
         run_static(&mut vm, "Driver", "relay()J", &[]).unwrap(),
         JavaReturn::Two([0x9abc_def0, 0x1234_5678])
     );
+}
+
+#[test]
+fn a_second_thread_waits_for_class_initialization_to_finish() {
+    for fails in [false, true] {
+        let mut vm = core_vm();
+        let mut initializer = vec![0x14, 0, 1, 0xb8, 0, 2]; // Thread.sleep(7)
+        if fails {
+            initializer.extend([0x01, 0xbf]); // throw null
+        } else {
+            initializer.extend([0x08, 0xb3, 0, 3, 0xb1]); // value = 5
+        }
+        load_class(
+            &mut vm,
+            "Slow",
+            "java/lang/Object",
+            vec![
+                ConstInfo::None,
+                ConstInfo::Long { bytes: 7 },
+                method_ref("java/lang/Thread", "sleep", "(J)V"),
+                int_field_ref("Slow", "value"),
+            ],
+            [static_int("value")],
+            [
+                java_method(
+                    acc_method::STATIC,
+                    "<clinit>",
+                    "()V",
+                    0,
+                    2,
+                    &initializer,
+                    &[],
+                ),
+                java_method(
+                    acc_method::STATIC,
+                    "read",
+                    "()I",
+                    0,
+                    1,
+                    &[0xb2, 0, 3, 0xac],
+                    &[],
+                ),
+            ],
+        );
+        let class = vm.get_class("Slow").unwrap();
+        let class_name = Rc::clone(&class.this_class);
+        let read = class.get_method("read()I").unwrap();
+        let owner = vm
+            .invoke_static(Rc::clone(&class), Rc::clone(&read), &[], false)
+            .unwrap();
+        let waiter = vm.invoke_static(class, read, &[], false).unwrap();
+
+        assert!(matches!(vm.tick(|| Duration::ZERO, 100), RunStatus::Ready));
+        let deadline = Duration::from_millis(7);
+        assert!(matches!(
+            vm.tick(|| Duration::ZERO, 100),
+            RunStatus::WaitingUntil(until) if until == deadline
+        ));
+        assert_eq!(vm.class_waiters[&class_name][0].id, waiter);
+
+        for (expected, error_class) in [
+            (owner, "java/lang/ExceptionInInitializerError"),
+            (waiter, "java/lang/NoClassDefFoundError"),
+        ] {
+            let RunStatus::Finished(id, result) = vm.tick(|| deadline, 100) else {
+                panic!("expected the thread to finish after class initialization");
+            };
+            assert_eq!(id, expected);
+            if fails {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<JavaException>().unwrap().class,
+                    error_class
+                );
+            } else {
+                assert_eq!(result.unwrap(), JavaReturn::One(5));
+            }
+        }
+        assert!(matches!(vm.tick(|| deadline, 100), RunStatus::Idle));
+    }
+}
+
+#[test]
+fn instruction_budget_yields_even_during_a_bytecode_loop() {
+    let mut vm = core_vm();
+    load_class(
+        &mut vm,
+        "Driver",
+        "java/lang/Object",
+        vec![],
+        [],
+        [
+            java_method(acc_method::STATIC, "loop", "()V", 0, 0, &[0xa7, 0, 0], &[]),
+            java_method(acc_method::STATIC, "read", "()I", 0, 1, &[0x04, 0xac], &[]),
+        ],
+    );
+    let class = vm.get_class("Driver").unwrap();
+    let looping = class.get_method("loop()V").unwrap();
+    let reading = class.get_method("read()I").unwrap();
+    vm.invoke_static(Rc::clone(&class), looping, &[], false)
+        .unwrap();
+    let reader = vm.invoke_static(class, reading, &[], false).unwrap();
+
+    assert!(matches!(vm.tick(|| Duration::ZERO, 10), RunStatus::Ready));
+    assert!(matches!(
+        vm.tick(|| Duration::ZERO, 10),
+        RunStatus::Finished(id, Ok(JavaReturn::One(1))) if id == reader
+    ));
+}
+
+#[test]
+fn sleep_uses_signed_long_milliseconds_and_the_clock_at_suspension() {
+    let mut vm = core_vm();
+    let class = vm.get_class("java/lang/Thread").unwrap();
+    let sleep = class.get_method("sleep(J)V").unwrap();
+    let sleeper = vm
+        .invoke_static(Rc::clone(&class), Rc::clone(&sleep), &[5, 1], false)
+        .unwrap();
+    let mut clock = [Duration::ZERO, Duration::from_millis(10)].into_iter();
+    let deadline = Duration::from_millis((1 << 32) + 15);
+    assert!(matches!(
+        vm.tick(|| clock.next().unwrap(), 10),
+        RunStatus::WaitingUntil(until) if until == deadline
+    ));
+
+    let invalid = vm
+        .invoke_static(class, sleep, &[0, u32::MAX], false)
+        .unwrap();
+    let RunStatus::Finished(id, Err(error)) = vm.tick(|| Duration::from_millis(10), 10) else {
+        panic!("expected negative sleep to throw");
+    };
+    assert_eq!(id, invalid);
+    assert_eq!(
+        error.downcast_ref::<JavaException>().unwrap().class,
+        "java/lang/IllegalArgumentException"
+    );
+    assert!(matches!(
+        vm.tick(|| deadline, 10),
+        RunStatus::Finished(id, Ok(JavaReturn::Void)) if id == sleeper
+    ));
 }

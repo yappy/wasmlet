@@ -28,6 +28,10 @@ impl JVM {
             heap: Vec::new(),
             native_methods: HashMap::new(),
             applet_parameters: HashMap::new(),
+            next_thread_id: 0,
+            ready_threads: VecDeque::new(),
+            sleeping_threads: Vec::new(),
+            class_waiters: HashMap::new(),
         }
     }
 
@@ -53,51 +57,41 @@ impl JVM {
             .map(Rc::clone)
     }
 
-    fn initialization_needed(&mut self, class: &JClass) -> anyhow::Result<bool> {
+    fn initialization_needed(&mut self, thread: ThreadId, class: &JClass) -> anyhow::Result<bool> {
         match self.class_rt[class.this_class.as_str()].initialization {
             Initialization::Pending => Ok(true),
-            Initialization::Running | Initialization::Done => Ok(false),
+            Initialization::Running(owner) => Ok(owner != thread),
+            Initialization::Done => Ok(false),
             Initialization::Failed => {
                 Err(self.new_java_exception("java/lang/NoClassDefFoundError"))
             }
         }
     }
 
-    fn initialize_class(
+    fn request_initialization(
         &mut self,
         th: &mut JThreadContext,
         class: Rc<JClass>,
-    ) -> anyhow::Result<()> {
-        if !self.initialization_needed(&class)? {
-            return Ok(());
+    ) -> anyhow::Result<Option<ThreadStep>> {
+        if !self.initialization_needed(th.id, &class)? {
+            return Ok(None);
         }
-        let name = class.this_class.as_str();
-        self.class_rt.get_mut(name).unwrap().initialization = Initialization::Running;
-        let result = self.run_class_initializer(th, &class);
-        self.class_rt.get_mut(name).unwrap().initialization = if result.is_ok() {
-            Initialization::Done
-        } else {
-            Initialization::Failed
-        };
-        let Err(error) = result else {
-            return Ok(());
-        };
-        if let Some(exception) = error.downcast_ref::<JavaException>()
-            && !self.is_subclass(
-                self.reference_class(exception.reference)?,
-                "java/lang/Error",
-            )?
+        if let Initialization::Running(_) = self.class_rt[class.this_class.as_str()].initialization
         {
-            return Err(self.new_java_exception("java/lang/ExceptionInInitializerError"));
+            return Ok(Some(ThreadStep::WaitForClass(Rc::clone(&class.this_class))));
         }
-        Err(error)
+        let runtime = self.class_rt.get_mut(class.this_class.as_str()).unwrap();
+        runtime.initialization = Initialization::Running(th.id);
+        th.initializers.push(ClassInitializer {
+            class: Rc::clone(&class),
+            depth: th.frames.len(),
+            phase: InitializationPhase::Superclass,
+        });
+        self.prepare_static_fields(&class)?;
+        Ok(None)
     }
 
-    fn run_class_initializer(
-        &mut self,
-        th: &mut JThreadContext,
-        class: &Rc<JClass>,
-    ) -> anyhow::Result<()> {
+    fn prepare_static_fields(&mut self, class: &JClass) -> anyhow::Result<()> {
         let mut fields = HashMap::new();
         for field in class
             .fields
@@ -118,21 +112,49 @@ impl JVM {
             .get_mut(class.this_class.as_str())
             .unwrap()
             .static_fields = fields;
-        if class.access_flags & acc_class::INTERFACE == 0
-            && let Some(superclass) = &class.super_class
-        {
-            self.initialize_class(th, self.get_class(superclass)?)?;
-        }
-        if let Some(method) = class.methods.get("<clinit>()V") {
-            let depth = th.frames.len();
-            if self
-                .invoke_method(th, Rc::clone(class), Rc::clone(method), &[])?
-                .is_none()
-            {
-                self.run_until(th, depth)?;
+        Ok(())
+    }
+
+    fn advance_initializer(&mut self, th: &mut JThreadContext) -> anyhow::Result<ThreadStep> {
+        let index = th.initializers.len() - 1;
+        let initializer = &th.initializers[index];
+        let class = Rc::clone(&initializer.class);
+        match initializer.phase {
+            InitializationPhase::Superclass => {
+                if class.access_flags & acc_class::INTERFACE == 0
+                    && let Some(superclass) = &class.super_class
+                    && let Some(wait) =
+                        self.request_initialization(th, self.get_class(superclass)?)?
+                {
+                    return Ok(wait);
+                }
+                th.initializers[index].phase = InitializationPhase::Body;
+            }
+            InitializationPhase::Body => {
+                th.initializers[index].phase = InitializationPhase::Complete;
+                if let Some(method) = class.methods.get("<clinit>()V").cloned()
+                    && let Some(NativeOutcome::Sleep(duration)) =
+                        self.invoke_method(th, class, method, &[])?
+                {
+                    return Ok(ThreadStep::Sleep(duration));
+                }
+            }
+            InitializationPhase::Complete => {
+                th.initializers.pop();
+                self.complete_initialization(&class, Initialization::Done);
             }
         }
-        Ok(())
+        Ok(ThreadStep::Continue)
+    }
+
+    fn complete_initialization(&mut self, class: &JClass, result: Initialization) {
+        self.class_rt
+            .get_mut(class.this_class.as_str())
+            .unwrap()
+            .initialization = result;
+        if let Some(waiters) = self.class_waiters.remove(&class.this_class) {
+            self.ready_threads.extend(waiters);
+        }
     }
 
     fn allocate(&mut self, object: HeapObject) -> anyhow::Result<u32> {
@@ -360,26 +382,80 @@ impl JVM {
     where
         F: Fn(&mut JVM, &[u32]) -> anyhow::Result<JavaReturn> + 'static,
     {
+        self.bind_native_effect(class, method, move |vm, _, args| {
+            function(vm, args).map(NativeOutcome::Return)
+        });
+    }
+
+    pub(super) fn bind_native_effect<F>(&mut self, class: &str, method: &str, function: F)
+    where
+        F: Fn(&mut JVM, &mut JThreadContext, &[u32]) -> anyhow::Result<NativeOutcome> + 'static,
+    {
         self.native_methods
             .insert((class.into(), method.into()), Rc::new(function));
     }
 
+    /// Queue a host entry. A lifecycle callback can defer the threads it
+    /// spawns until the callback returns or first blocks.
     pub fn invoke_static(
         &mut self,
-        th: &mut JThreadContext,
         cls: Rc<JClass>,
         method: Rc<MethodInfo>,
         args: &[u32],
-    ) -> anyhow::Result<()> {
+        defer_spawned_threads: bool,
+    ) -> anyhow::Result<ThreadId> {
         anyhow::ensure!(
             args.len() == Self::argument_slots(&method, true)?,
             "incorrect argument slot count"
         );
-        self.initialize_class(th, Rc::clone(&cls))?;
-        if let Some(value) = self.invoke_method(th, cls, method, args)? {
-            th.accept_return(value)?;
+        let mut th = self.new_thread(cls, method, args, true)?;
+        th.deferred_threads = defer_spawned_threads.then(Vec::new);
+        let id = th.id;
+        self.ready_threads.push_back(th);
+        Ok(id)
+    }
+
+    pub(super) fn start_thread(
+        &mut self,
+        caller: &mut JThreadContext,
+        target: u32,
+    ) -> anyhow::Result<()> {
+        if target != 0 {
+            let (class, method) = self.resolve_method(self.reference_class(target)?, "run()V")?;
+            anyhow::ensure!(
+                Self::argument_slots(&method, false)? == 1
+                    && method.access_flags & acc_method::PUBLIC != 0,
+                "invalid Runnable.run method"
+            );
+            let thread = self.new_thread(class, method, &[target], false)?;
+            if let Some(deferred) = &mut caller.deferred_threads {
+                deferred.push(thread);
+            } else {
+                self.ready_threads.push_back(thread);
+            }
         }
         Ok(())
+    }
+
+    fn new_thread(
+        &mut self,
+        class: Rc<JClass>,
+        method: Rc<MethodInfo>,
+        args: &[u32],
+        initialize: bool,
+    ) -> anyhow::Result<JThreadContext> {
+        self.next_thread_id = self
+            .next_thread_id
+            .checked_add(1)
+            .context("thread ID overflow")?;
+        let mut thread = JThreadContext::new(ThreadId(self.next_thread_id));
+        thread.entry = Some(EntryCall {
+            class,
+            method,
+            args: args.to_vec(),
+            initialize,
+        });
+        Ok(thread)
     }
 
     fn argument_slots(method: &MethodInfo, is_static: bool) -> anyhow::Result<usize> {
@@ -395,23 +471,27 @@ impl JVM {
             + usize::from(!is_static))
     }
 
-    /// A native call finishes immediately. A Java call pushes a frame.
+    /// A native call returns an outcome. A Java call pushes a frame.
     fn invoke_method(
         &mut self,
         th: &mut JThreadContext,
         cls: Rc<JClass>,
         method: Rc<MethodInfo>,
         locals: &[u32],
-    ) -> anyhow::Result<Option<JavaReturn>> {
+    ) -> anyhow::Result<Option<NativeOutcome>> {
         if method.access_flags & acc_method::NATIVE != 0 {
             let function = self
                 .native_methods
                 .get(&(cls.this_class.to_string(), method.name_desc.clone()))
                 .context("native method is not bound")?
                 .clone();
-            let result = function(self, locals)?;
+            let result = function(self, th, locals)?;
+            let slots = match &result {
+                NativeOutcome::Return(value) => value.slots().len(),
+                NativeOutcome::Sleep(_) => 0,
+            };
             anyhow::ensure!(
-                result.slots().len() == method.return_slots(),
+                slots == method.return_slots(),
                 "incorrect native return slot count"
             );
             return Ok(Some(result));
@@ -429,72 +509,177 @@ impl JVM {
         Ok(None)
     }
 
-    pub fn run(&mut self, th: &mut JThreadContext) -> anyhow::Result<JavaReturn> {
-        let native_result = std::mem::take(&mut th.native_entry_result);
-        if th.frames.is_empty() {
-            return Ok(native_result);
-        }
-        self.run_until(th, 0)
-    }
-
-    fn run_until(&mut self, th: &mut JThreadContext, depth: usize) -> anyhow::Result<JavaReturn> {
-        while th.frames.len() > depth {
-            match self.resume_frame(th, depth) {
-                Ok(Some(result)) => return Ok(result),
-                Ok(None) => {}
+    /// Run one Java thread for at most `budget` bytecode instructions.
+    /// The host supplies a monotonic clock and arranges any timer or next task.
+    /// After a `Finished` event, call again to advance the other threads.
+    pub fn tick(&mut self, mut now: impl FnMut() -> Duration, mut budget: usize) -> RunStatus {
+        let current_time = now();
+        self.ready_threads.extend(
+            self.sleeping_threads
+                .extract_if(.., |(deadline, _)| *deadline <= current_time)
+                .map(|(_, thread)| thread),
+        );
+        let Some(mut th) = self.ready_threads.pop_front() else {
+            return self.scheduler_status();
+        };
+        while budget != 0 {
+            let step = self.advance_thread(&mut th, &mut budget);
+            match step {
+                Ok(ThreadStep::Continue) => {}
+                Ok(ThreadStep::Sleep(duration)) => {
+                    self.publish_deferred_threads(&mut th);
+                    self.sleeping_threads
+                        .push((now().saturating_add(duration), th));
+                    return self.scheduler_status();
+                }
+                Ok(ThreadStep::WaitForClass(class)) => {
+                    self.publish_deferred_threads(&mut th);
+                    self.class_waiters.entry(class).or_default().push(th);
+                    return self.scheduler_status();
+                }
+                Ok(ThreadStep::Finished) => {
+                    debug_assert!(th.stack.is_empty());
+                    self.publish_deferred_threads(&mut th);
+                    return RunStatus::Finished(th.id, Ok(th.entry_result));
+                }
                 Err(error) => {
-                    let outcome = match error.downcast_ref::<JavaException>() {
-                        Some(exception) => self.catch_exception(th, depth, exception),
-                        None => Ok(false),
-                    };
-                    match outcome {
-                        Ok(true) => continue,
-                        Ok(false) => {
-                            th.unwind_to(depth);
-                            return Err(error);
+                    if let Err(error) = self.handle_thread_error(&mut th, error) {
+                        for initializer in th.initializers.drain(..).rev() {
+                            self.complete_initialization(
+                                &initializer.class,
+                                Initialization::Failed,
+                            );
                         }
-                        Err(handler_error) => {
-                            th.unwind_to(depth);
-                            return Err(handler_error);
-                        }
+                        self.publish_deferred_threads(&mut th);
+                        return RunStatus::Finished(th.id, Err(error));
                     }
                 }
             }
         }
-        Ok(JavaReturn::Void)
+        self.ready_threads.push_back(th);
+        RunStatus::Ready
+    }
+
+    fn scheduler_status(&self) -> RunStatus {
+        if !self.ready_threads.is_empty() {
+            RunStatus::Ready
+        } else if let Some(deadline) = self.sleeping_threads.iter().map(|(until, _)| *until).min() {
+            RunStatus::WaitingUntil(deadline)
+        } else if self.class_waiters.is_empty() {
+            RunStatus::Idle
+        } else {
+            RunStatus::Blocked
+        }
+    }
+
+    fn publish_deferred_threads(&mut self, th: &mut JThreadContext) {
+        if let Some(deferred) = th.deferred_threads.take() {
+            self.ready_threads.extend(deferred);
+        }
+    }
+
+    fn advance_thread(
+        &mut self,
+        th: &mut JThreadContext,
+        budget: &mut usize,
+    ) -> anyhow::Result<ThreadStep> {
+        if th.at_initializer_boundary() {
+            return self.advance_initializer(th);
+        }
+        if !th.frames.is_empty() {
+            return self.resume_frame(th, budget);
+        }
+        let Some(entry) = &th.entry else {
+            return Ok(ThreadStep::Finished);
+        };
+        if entry.initialize && self.initialization_needed(th.id, &entry.class)? {
+            let class = Rc::clone(&entry.class);
+            return Ok(self
+                .request_initialization(th, class)?
+                .unwrap_or(ThreadStep::Continue));
+        }
+        let entry = th.entry.take().unwrap();
+        self.apply_call(th, entry.class, entry.method, &entry.args)
+    }
+
+    fn apply_call(
+        &mut self,
+        th: &mut JThreadContext,
+        class: Rc<JClass>,
+        method: Rc<MethodInfo>,
+        args: &[u32],
+    ) -> anyhow::Result<ThreadStep> {
+        match self.invoke_method(th, class, method, args)? {
+            Some(NativeOutcome::Sleep(duration)) => Ok(ThreadStep::Sleep(duration)),
+            Some(NativeOutcome::Return(value)) => {
+                th.accept_return(value)?;
+                Ok(ThreadStep::Continue)
+            }
+            None => Ok(ThreadStep::Continue),
+        }
     }
 
     fn resume_frame(
         &mut self,
         th: &mut JThreadContext,
-        depth: usize,
-    ) -> anyhow::Result<Option<JavaReturn>> {
-        let mut frame = th.pop_frame();
-        let result = self.run_internal(&mut th.stack, &mut frame);
-        if let Ok(ExecOpResult::Return(value)) = result {
-            th.stack.truncate(frame.range.start as usize);
-            if th.frames.len() == depth {
-                return Ok(Some(value));
-            }
-            th.accept_return(value)?;
-            return Ok(None);
-        }
-        th.push_frame(frame);
-        match result? {
-            ExecOpResult::Initialize(class) => {
-                // Retry the active-use opcode after initialization completes.
-                let caller = th.current_frame();
-                caller.pc = caller.instruction_pc;
-                self.initialize_class(th, class)?;
-            }
-            ExecOpResult::Invoke(class, method, locals) => {
-                if let Some(value) = self.invoke_method(th, class, method, &locals)? {
+        budget: &mut usize,
+    ) -> anyhow::Result<ThreadStep> {
+        let frame = th.frames.last_mut().unwrap();
+        let result = self.run_internal(th.id, &mut th.stack, frame, budget)?;
+        match result {
+            ExecOpResult::Return(value) => {
+                th.discard_frame();
+                if !th.at_initializer_boundary() {
                     th.accept_return(value)?;
                 }
             }
-            ExecOpResult::Continue | ExecOpResult::Return(_) => unreachable!(),
+            ExecOpResult::Initialize(class) => {
+                // Retry the active-use opcode after initialization completes.
+                frame.pc = frame.instruction_pc;
+                if let Some(wait) = self.request_initialization(th, class)? {
+                    return Ok(wait);
+                }
+            }
+            ExecOpResult::Invoke(class, method, locals) => {
+                return self.apply_call(th, class, method, &locals);
+            }
+            ExecOpResult::Continue => {}
         }
-        Ok(None)
+        Ok(ThreadStep::Continue)
+    }
+
+    fn handle_thread_error(
+        &mut self,
+        th: &mut JThreadContext,
+        mut error: anyhow::Error,
+    ) -> anyhow::Result<()> {
+        while let Some(initializer) = th.initializers.last() {
+            let depth = initializer.depth;
+            if let Some(exception) = error.downcast_ref::<JavaException>()
+                && self.catch_exception(th, depth, exception)?
+            {
+                return Ok(());
+            }
+            while th.frames.len() > depth {
+                th.discard_frame();
+            }
+            let initializer = th.initializers.pop().unwrap();
+            self.complete_initialization(&initializer.class, Initialization::Failed);
+            if let Some(exception) = error.downcast_ref::<JavaException>()
+                && !self.is_subclass(
+                    self.reference_class(exception.reference)?,
+                    "java/lang/Error",
+                )?
+            {
+                error = self.new_java_exception("java/lang/ExceptionInInitializerError");
+            }
+        }
+        if let Some(exception) = error.downcast_ref::<JavaException>()
+            && self.catch_exception(th, 0, exception)?
+        {
+            return Ok(());
+        }
+        Err(error)
     }
 
     fn catch_exception(
@@ -530,18 +715,20 @@ impl JVM {
                 frame.push(&mut th.stack, exception.reference)?;
                 return Ok(true);
             }
-            let frame = th.pop_frame();
-            th.stack.truncate(frame.range.start as usize);
+            th.discard_frame();
         }
         Ok(false)
     }
 
     fn run_internal(
         &mut self,
-        stack: &mut Vec<u32>,
+        thread: ThreadId,
+        stack: &mut [u32],
         frame: &mut JStackFrame,
+        budget: &mut usize,
     ) -> anyhow::Result<ExecOpResult> {
-        loop {
+        while *budget != 0 {
+            *budget -= 1;
             let code = match &frame.method.method_body {
                 MethodBody::Java(code) => &code.code,
                 _ => anyhow::bail!("method has no executable Java code"),
@@ -549,7 +736,6 @@ impl JVM {
             let pc = frame.pc;
             frame.instruction_pc = pc;
             let (op, len) = next_op(code.get(pc as usize..).context("invalid pc")?)?;
-            println!("[{pc}] {op:?}");
             frame.pc += len as u32;
             // Branch offsets are relative to the opcode, not the following instruction.
             let op = match op {
@@ -576,14 +762,29 @@ impl JVM {
                     }
                     continue;
                 }
+                op::Op::Ifgt { branch } | op::Op::Ifle { branch } => {
+                    let value = frame.pop(stack)? as i32;
+                    if (value > 0) == matches!(op, op::Op::Ifgt { .. }) {
+                        frame.branch(pc, branch)?;
+                    }
+                    continue;
+                }
                 op => op,
             };
-            let result = self.exec_op(stack, frame, op)?;
+            let result = self.exec_op(thread, stack, frame, op)?;
             if !matches!(result, ExecOpResult::Continue) {
                 return Ok(result);
             }
         }
+        Ok(ExecOpResult::Continue)
     }
+}
+
+enum ThreadStep {
+    Continue,
+    Sleep(Duration),
+    WaitForClass(Rc<String>),
+    Finished,
 }
 
 enum ExecOpResult {
@@ -616,6 +817,7 @@ impl JVM {
 
     fn exec_invoke(
         &mut self,
+        thread: ThreadId,
         stack: &[u32],
         frame: &mut JStackFrame,
         op: op::Op,
@@ -646,7 +848,7 @@ impl JVM {
         };
         let is_static = matches!(op, Op::InvokeStatic { .. });
         let count = Self::argument_slots(&method, is_static)?;
-        if is_static && self.initialization_needed(&declaring_class)? {
+        if is_static && self.initialization_needed(thread, &declaring_class)? {
             return Ok(ExecOpResult::Initialize(declaring_class));
         }
         let mut locals = vec![0; count];
@@ -673,6 +875,7 @@ impl JVM {
 
     fn exec_op(
         &mut self,
+        thread: ThreadId,
         stack: &mut [u32],
         frame: &mut JStackFrame,
         op: op::Op,
@@ -708,7 +911,7 @@ impl JVM {
                     "field is not static"
                 );
                 let declaring_class = self.get_class(&key.0)?;
-                if self.initialization_needed(&declaring_class)? {
+                if self.initialization_needed(thread, &declaring_class)? {
                     return Ok(ExecOpResult::Initialize(declaring_class));
                 }
                 let slots = self
@@ -770,10 +973,14 @@ impl JVM {
                 frame.pop(stack)?;
                 ExecOpResult::Continue
             }
-            Op::Iadd => {
+            Op::Iadd | Op::Isub => {
                 let right = frame.pop(stack)?;
                 let left = frame.pop(stack)?;
-                frame.push(stack, left.wrapping_add(right))?;
+                let value = match op {
+                    Op::Iadd => left.wrapping_add(right),
+                    _ => left.wrapping_sub(right),
+                };
+                frame.push(stack, value)?;
                 ExecOpResult::Continue
             }
             Op::Iload0
@@ -839,7 +1046,7 @@ impl JVM {
             }
             Op::New { index } => {
                 let class = self.get_class(&cls.constant_pool.get_class(index)?)?;
-                if self.initialization_needed(&class)? {
+                if self.initialization_needed(thread, &class)? {
                     return Ok(ExecOpResult::Initialize(class));
                 }
                 let reference = self.new_instance(class)?;
@@ -879,7 +1086,7 @@ impl JVM {
             Op::InvokeStatic { index }
             | Op::InvokeSpecial { index }
             | Op::InvokeVirtual { index } => {
-                return self.exec_invoke(stack, frame, op, index);
+                return self.exec_invoke(thread, stack, frame, op, index);
             }
             Op::Return => ExecOpResult::Return(frame.return_value(stack, 0)?),
             Op::Ireturn | Op::Freturn | Op::Areturn => {
@@ -988,22 +1195,40 @@ impl JStackFrame {
 }
 
 impl JThreadContext {
+    const MAX_STACK: usize = 1024;
+
+    fn new(id: ThreadId) -> Self {
+        Self {
+            id,
+            stack: Vec::new(),
+            frames: Vec::new(),
+            entry: None,
+            entry_result: JavaReturn::Void,
+            initializers: Vec::new(),
+            deferred_threads: None,
+        }
+    }
+
+    fn at_initializer_boundary(&self) -> bool {
+        self.initializers
+            .last()
+            .is_some_and(|initializer| initializer.depth == self.frames.len())
+    }
+
     fn accept_return(&mut self, value: JavaReturn) -> anyhow::Result<()> {
         if let Some(caller) = self.frames.last_mut() {
             for &slot in value.slots() {
                 caller.push(&mut self.stack, slot)?;
             }
         } else {
-            self.native_entry_result = value;
+            self.entry_result = value;
         }
         Ok(())
     }
 
-    fn unwind_to(&mut self, depth: usize) {
-        while self.frames.len() > depth {
-            let frame = self.pop_frame();
-            self.stack.truncate(frame.range.start as usize);
-        }
+    fn discard_frame(&mut self) {
+        let frame = self.frames.pop().unwrap();
+        self.stack.truncate(frame.range.start as usize);
     }
 
     fn new_frame(
@@ -1023,7 +1248,7 @@ impl JThreadContext {
         let stack_consume = size as usize;
         let base = self.stack.len() as u32;
         anyhow::ensure!(
-            self.stack.len() + stack_consume <= Self::MAX_STACK as usize,
+            self.stack.len() + stack_consume <= Self::MAX_STACK,
             "stack overflow"
         );
         let top = base + size;
@@ -1041,18 +1266,7 @@ impl JThreadContext {
             method,
         });
 
-        Ok(self.current_frame())
-    }
-
-    fn current_frame(&mut self) -> &mut JStackFrame {
-        self.frames.last_mut().expect("no frames")
-    }
-    fn push_frame(&mut self, frame: JStackFrame) {
-        self.frames.push(frame);
-    }
-
-    fn pop_frame(&mut self) -> JStackFrame {
-        self.frames.pop().expect("no frames")
+        Ok(self.frames.last_mut().unwrap())
     }
 }
 
@@ -1078,9 +1292,19 @@ mod runtime_tests;
 mod tests {
     use super::*;
 
+    pub(super) fn run_entry(vm: &mut JVM, id: ThreadId) -> anyhow::Result<JavaReturn> {
+        loop {
+            match vm.tick(|| Duration::ZERO, 1) {
+                RunStatus::Ready => {}
+                RunStatus::Finished(thread, result) if thread == id => return result,
+                status => panic!("unexpected scheduler status: {status:?}"),
+            }
+        }
+    }
+
     #[test]
     fn runs_original_masao_constructor_and_reads_fields() {
-        assert_eq!(run_masao_startup(false, None), [70, 10]);
+        assert_eq!(run_masao_startup(false, None).1, [70, 10]);
     }
 
     #[test]
@@ -1094,14 +1318,60 @@ mod tests {
             (Some("1000"), 300),
         ] {
             assert_eq!(
-                run_masao_startup(true, parameter),
+                run_masao_startup(true, parameter).1,
                 [interval, 10],
                 "{parameter:?}"
             );
         }
     }
 
-    fn run_masao_startup(start: bool, parameter: Option<&str>) -> Vec<u32> {
+    #[test]
+    fn original_masao_thread_sleeps_nine_times_before_init_j() {
+        let (mut vm, fields) = run_masao_startup(true, Some("42"));
+        assert_eq!(fields, [42, 10]);
+        assert_eq!(vm.ready_threads.len(), 1);
+        let entry = vm.ready_threads[0].entry.as_ref().unwrap();
+        assert_eq!(entry.method.name_desc, "run()V");
+        let applet = entry.args[0];
+        let countdown = (
+            Rc::new("MasaoConstruction".to_string()),
+            "th_jmI".to_string(),
+        );
+
+        for step in 0..9 {
+            let now = Duration::from_millis(step * 70);
+            let deadline = now + Duration::from_millis(70);
+            assert!(
+                matches!(vm.tick(|| now, 100), RunStatus::WaitingUntil(until) if until == deadline)
+            );
+            assert_eq!(
+                vm.instance_field_slots(applet, &countdown).unwrap()[0],
+                9 - step as u32
+            );
+
+            assert!(matches!(
+                vm.tick(|| deadline - Duration::from_millis(1), 100),
+                RunStatus::WaitingUntil(until) if until == deadline
+            ));
+            assert_eq!(
+                vm.instance_field_slots(applet, &countdown).unwrap()[0],
+                9 - step as u32
+            );
+        }
+
+        // Fifteen instructions from the last sleep to the call of init_j().
+        assert!(matches!(
+            vm.tick(|| Duration::from_millis(630), 15),
+            RunStatus::Ready
+        ));
+        assert_eq!(vm.instance_field_slots(applet, &countdown).unwrap()[0], 0);
+        let frame = vm.ready_threads[0].frames.last().unwrap();
+        assert_eq!(frame.class.this_class.as_str(), "MasaoConstruction");
+        assert_eq!(frame.method.name_desc, "init_j()V");
+        assert_eq!(frame.pc, 0);
+    }
+
+    fn run_masao_startup(start: bool, parameter: Option<&str>) -> (JVM, Vec<u32>) {
         use std::cell::RefCell;
 
         let mut vm = JVM::new();
@@ -1210,13 +1480,13 @@ mod tests {
 
         let class = vm.get_class(&driver_name).unwrap();
         let method = class.get_method("run()V").unwrap();
-        let mut thread = JThreadContext::default();
-        vm.invoke_static(&mut thread, class, method, &[]).unwrap();
-        vm.run(&mut thread).unwrap();
-        assert!(thread.frames.is_empty());
-        assert!(thread.stack.is_empty());
+        let defer_spawned_threads = true;
+        let id = vm
+            .invoke_static(class, method, &[], defer_spawned_threads)
+            .unwrap();
+        run_entry(&mut vm, id).unwrap();
         let result = values.borrow().clone();
-        result
+        (vm, result)
     }
 
     #[test]
@@ -1287,15 +1557,13 @@ mod tests {
             let reference = vm.string_array(&args).unwrap();
             let class = vm.get_class("Hello").unwrap();
             let method = class.get_method("main([Ljava/lang/String;)V").unwrap();
-            let mut thread = JThreadContext::default();
-            vm.invoke_static(&mut thread, class, method, &[reference])
+            let id = vm
+                .invoke_static(class, method, &[reference], false)
                 .unwrap();
-            vm.run(&mut thread).unwrap();
+            run_entry(&mut vm, id).unwrap();
             let mut expected = vec!["Hello, world!".to_string()];
             expected.extend(args);
             assert_eq!(*output.borrow(), expected);
-            assert!(thread.frames.is_empty());
-            assert!(thread.stack.is_empty());
         }
     }
 
@@ -1345,12 +1613,9 @@ mod tests {
         let array = vm.string_array(&[]).unwrap();
         let class = vm.get_class("Hello").unwrap();
         let method = class.get_method("main([Ljava/lang/String;)V").unwrap();
-        let mut thread = JThreadContext::default();
-        vm.invoke_static(&mut thread, class, method, &[array])
-            .unwrap();
-        vm.run(&mut thread).unwrap();
-        assert!(thread.frames.is_empty());
-        assert!(thread.stack.is_empty());
+        let id = vm.invoke_static(class, method, &[array], false).unwrap();
+        run_entry(&mut vm, id).unwrap();
+        assert!(matches!(vm.tick(|| Duration::ZERO, 1), RunStatus::Idle));
     }
 
     fn frame(constants: Vec<ConstInfo>, max_stack: u16) -> (JThreadContext, JStackFrame) {
@@ -1370,14 +1635,14 @@ mod tests {
             ret_type: None,
             param_types: vec![],
         });
-        let mut thread = JThreadContext::default();
+        let mut thread = JThreadContext::new(ThreadId(1));
         // Leave an older frame on the stack to test nonzero frame offsets.
         let class = Rc::new(class);
         thread
             .new_frame(Rc::clone(&class), Rc::clone(&method))
             .unwrap();
         thread.new_frame(class, method).unwrap();
-        let frame = thread.pop_frame();
+        let frame = thread.frames.pop().unwrap();
         (thread, frame)
     }
 
@@ -1393,8 +1658,13 @@ mod tests {
             2,
         );
         for index in [1, 2] {
-            vm.exec_op(&mut thread.stack, &mut frame, op::Op::Ldc { index })
-                .unwrap();
+            vm.exec_op(
+                thread.id,
+                &mut thread.stack,
+                &mut frame,
+                op::Op::Ldc { index },
+            )
+            .unwrap();
         }
         let base = frame.range.start as usize;
         assert_eq!(frame.sp, 3);
@@ -1402,8 +1672,13 @@ mod tests {
         assert_eq!(thread.stack[base + 1] as i32, -123);
         assert_eq!(thread.stack[base + 2], (-0.0f32).to_bits());
         assert!(
-            vm.exec_op(&mut thread.stack, &mut frame, op::Op::Ldc { index: 1 })
-                .is_err()
+            vm.exec_op(
+                thread.id,
+                &mut thread.stack,
+                &mut frame,
+                op::Op::Ldc { index: 1 }
+            )
+            .is_err()
         );
         assert_eq!(frame.sp, 3);
     }
@@ -1422,8 +1697,13 @@ mod tests {
                 ],
                 1,
             );
-            vm.exec_op(&mut thread.stack, &mut frame, op::Op::Ldc { index: 1 })
-                .unwrap();
+            vm.exec_op(
+                thread.id,
+                &mut thread.stack,
+                &mut frame,
+                op::Op::Ldc { index: 1 },
+            )
+            .unwrap();
             let reference = thread.stack[(frame.range.start + frame.sp - 1) as usize];
             assert_ne!(reference, 0);
             assert_eq!(vm.strings.get(&text.to_string()), Some(&reference));
@@ -1439,8 +1719,13 @@ mod tests {
         let (mut thread, mut frame) = frame(vec![ConstInfo::None], 1);
         for index in [0, 1] {
             assert!(
-                vm.exec_op(&mut thread.stack, &mut frame, op::Op::Ldc { index })
-                    .is_err()
+                vm.exec_op(
+                    thread.id,
+                    &mut thread.stack,
+                    &mut frame,
+                    op::Op::Ldc { index }
+                )
+                .is_err()
             );
             assert_eq!(frame.sp, 1);
             assert!(thread.stack.iter().all(|slot| *slot == 0));

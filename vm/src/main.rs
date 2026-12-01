@@ -1,4 +1,4 @@
-use crate::jvm::JThreadContext;
+use crate::jvm::RunStatus;
 
 mod jvm;
 mod res;
@@ -38,12 +38,34 @@ fn run_main(vm: &mut jvm::JVM, cls: &str, args: &[String]) -> anyhow::Result<()>
     let method = main_class.get_method("main([Ljava/lang/String;)V")?;
     println!("Invoke {cls}.main(String[] args)");
 
-    let mut th = JThreadContext::default();
     let args = vm.string_array(args)?;
-    vm.invoke_static(&mut th, main_class, method, &[args])?;
-    vm.run(&mut th)?;
-
-    Ok(())
+    vm.invoke_static(main_class, method, &[args], false)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
+    #[cfg(not(target_arch = "wasm32"))]
+    let now = || start.elapsed();
+    #[cfg(target_arch = "wasm32")]
+    let now = || std::time::Duration::ZERO;
+    loop {
+        match vm.tick(now, 10_000) {
+            RunStatus::Ready => {}
+            RunStatus::WaitingUntil(deadline) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                std::thread::sleep(deadline.saturating_sub(now()));
+                #[cfg(target_arch = "wasm32")]
+                anyhow::bail!(
+                    "Java thread is waiting until {deadline:?}; a host timer is required"
+                );
+            }
+            RunStatus::Blocked => {
+                anyhow::bail!("all Java threads are blocked on class initialization")
+            }
+            RunStatus::Idle => return Ok(()),
+            RunStatus::Finished(thread, result) => {
+                result.map_err(|error| error.context(format!("Java thread {thread:?} failed")))?;
+            }
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {

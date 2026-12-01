@@ -4,7 +4,11 @@ mod op;
 mod parse;
 mod stdlib;
 
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+    time::Duration,
+};
 
 pub use op::next_op;
 pub use stdlib::load_core as stdlib_load_core;
@@ -17,6 +21,10 @@ pub struct JVM {
     heap: Vec<HeapObject>,
     native_methods: HashMap<(String, String), NativeBinding>,
     applet_parameters: HashMap<String, Rc<String>>,
+    next_thread_id: u64,
+    ready_threads: VecDeque<JThreadContext>,
+    sleeping_threads: Vec<(Duration, JThreadContext)>,
+    class_waiters: HashMap<Rc<String>, Vec<JThreadContext>>,
 }
 
 enum HeapObject {
@@ -33,7 +41,25 @@ struct Instance {
 
 type InstanceFieldKey = (Rc<String>, String);
 
-type NativeBinding = Rc<dyn Fn(&mut JVM, &[u32]) -> anyhow::Result<JavaReturn>>;
+type NativeBinding =
+    Rc<dyn Fn(&mut JVM, &mut JThreadContext, &[u32]) -> anyhow::Result<NativeOutcome>>;
+
+enum NativeOutcome {
+    Return(JavaReturn),
+    Sleep(Duration),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadId(u64);
+
+#[derive(Debug)]
+pub enum RunStatus {
+    Ready,
+    WaitingUntil(Duration),
+    Blocked,
+    Idle,
+    Finished(ThreadId, anyhow::Result<JavaReturn>),
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum JavaReturn {
@@ -54,26 +80,38 @@ impl JavaReturn {
 }
 
 #[derive(Debug)]
-pub struct JThreadContext {
+struct JThreadContext {
+    id: ThreadId,
     stack: Vec<u32>,
     frames: Vec<JStackFrame>,
-    native_entry_result: JavaReturn,
+    entry: Option<EntryCall>,
+    entry_result: JavaReturn,
+    initializers: Vec<ClassInitializer>,
+    // When requested for lifecycle callbacks, hold spawned threads until this
+    // entry returns or first blocks.
+    deferred_threads: Option<Vec<JThreadContext>>,
 }
 
-impl JThreadContext {
-    pub const DEFAULT_STACK: u32 = 1024;
-    pub const MAX_STACK: u32 = 1024;
-    pub const DEFAULT_FRAME: u32 = Self::DEFAULT_STACK / 8;
+#[derive(Debug)]
+struct EntryCall {
+    class: Rc<JClass>,
+    method: Rc<MethodInfo>,
+    args: Vec<u32>,
+    initialize: bool,
 }
 
-impl Default for JThreadContext {
-    fn default() -> Self {
-        Self {
-            stack: Vec::with_capacity(Self::DEFAULT_STACK as usize),
-            frames: Vec::with_capacity(Self::DEFAULT_FRAME as usize),
-            native_entry_result: JavaReturn::Void,
-        }
-    }
+#[derive(Debug)]
+struct ClassInitializer {
+    class: Rc<JClass>,
+    depth: usize,
+    phase: InitializationPhase,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InitializationPhase {
+    Superclass,
+    Body,
+    Complete,
 }
 
 #[derive(Debug)]
@@ -246,7 +284,7 @@ struct JClassRuntimeInfo {
 enum Initialization {
     #[default]
     Pending,
-    Running,
+    Running(ThreadId),
     Done,
     Failed,
 }

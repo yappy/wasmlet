@@ -388,9 +388,16 @@ pub fn next_op(bcode: &[u8]) -> anyhow::Result<(Op, usize)> {
         0x57 => Op::Pop,
         0x59 => Op::Dup,
         0x60 => Op::Iadd,
+        0x64 => Op::Isub,
         0x84 => Op::Iinc {
             index: rest.try_get_u8().context("invalid op")?,
             constant: rest.try_get_i8().context("invalid op")?,
+        },
+        0x9d => Op::Ifgt {
+            branch: rest.try_get_i16()?,
+        },
+        0x9e => Op::Ifle {
+            branch: rest.try_get_i16()?,
         },
         0xa2 => Op::IfIcmpge {
             branch: rest.try_get_i16().context("invalid op")?,

@@ -10,7 +10,7 @@ pub fn load_core(jvm: &mut JVM) {
     load_empty_constructor(jvm, "java/lang/String", Some(OBJECT));
     load_exceptions(jvm);
     load_applet(jvm);
-    load_thread_stub(jvm);
+    load_thread(jvm);
     load_integer(jvm);
 
     let out = field(
@@ -77,20 +77,46 @@ fn load_applet(jvm: &mut JVM) {
     });
 }
 
-fn load_thread_stub(jvm: &mut JVM) {
+fn load_thread(jvm: &mut JVM) {
+    let target = field(acc_field::PRIVATE, "target", "Ljava/lang/Runnable;");
+    let started = field(acc_field::PRIVATE, "started", "Z");
+    let class = Rc::new(THREAD.into());
+    let target_key = (Rc::clone(&class), target.name_desc.clone());
+    let started_key = (class, started.name_desc.clone());
     load_class(
         jvm,
         THREAD,
         Some(OBJECT),
-        [],
+        [target, started],
         [
             native_method(0, "<init>", "(Ljava/lang/Runnable;)V"),
             native_method(0, "start", "()V"),
+            native_method(acc_method::STATIC, "sleep", "(J)V"),
         ],
     );
-    // Keep startup synchronous until the VM can schedule and resume Java threads.
-    jvm.bind_native(THREAD, "<init>(Ljava/lang/Runnable;)V", |_, _| Ok(()));
-    jvm.bind_native(THREAD, "start()V", |_, _| Ok(()));
+
+    let constructor_target_key = target_key.clone();
+    jvm.bind_native(THREAD, "<init>(Ljava/lang/Runnable;)V", move |vm, args| {
+        vm.instance_field_slots(args[0], &constructor_target_key)?[0] = args[1];
+        Ok(())
+    });
+    jvm.bind_native_effect(THREAD, "start()V", move |vm, caller, args| {
+        let thread = args[0];
+        if vm.instance_field_slots(thread, &started_key)?[0] != 0 {
+            return Err(vm.new_java_exception("java/lang/IllegalThreadStateException"));
+        }
+        let target = vm.instance_field_slots(thread, &target_key)?[0];
+        vm.start_thread(caller, target)?;
+        vm.instance_field_slots(thread, &started_key)?[0] = 1;
+        Ok(NativeOutcome::Return(JavaReturn::Void))
+    });
+    jvm.bind_native_effect(THREAD, "sleep(J)V", |vm, _, args| {
+        let millis = (u64::from(args[0]) | u64::from(args[1]) << 32) as i64;
+        if millis < 0 {
+            return Err(vm.new_java_exception("java/lang/IllegalArgumentException"));
+        }
+        Ok(NativeOutcome::Sleep(Duration::from_millis(millis as u64)))
+    });
 }
 
 fn load_integer(jvm: &mut JVM) {
@@ -132,6 +158,10 @@ fn load_exceptions(jvm: &mut JVM) {
         ("Exception", "java/lang/Throwable"),
         ("RuntimeException", "java/lang/Exception"),
         ("IllegalArgumentException", "java/lang/RuntimeException"),
+        (
+            "IllegalThreadStateException",
+            "java/lang/IllegalArgumentException",
+        ),
         (
             "NumberFormatException",
             "java/lang/IllegalArgumentException",
