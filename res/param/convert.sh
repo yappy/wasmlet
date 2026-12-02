@@ -4,7 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")" || exit 1
 
 mkdir -p ./mc2
-for input in ../original/mc2/game*.html; do
+for input in ../../original/mc2/game*.html; do
     filename=${input##*/}
     num=${filename#game}
     num=${num%.html}

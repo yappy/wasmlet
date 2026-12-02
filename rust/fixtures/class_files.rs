@@ -1,6 +1,6 @@
 macro_rules! class_file {
     ($dir:expr, $name:expr) => {
-        include_bytes!(concat!("../../", $dir, "/", $name, ".class"))
+        include_bytes!(concat!("../../res/jclass/", $dir, "/", $name, ".class"))
     };
 }
 
