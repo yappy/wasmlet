@@ -22,6 +22,19 @@ The runner uses the original applet parameters from `res/param/mc2/1.toml` by de
 
 Rust hosts install an `AwtHost` with `vm::jvm::load_awt` after loading the core classes. Browser hosts pass an `AwtCallbacks` object to `Vm.setAwtHost` once per VM. The callbacks are synchronous, so load browser assets in advance and queue repaint work for after the VM yields. The browser API currently exposes VM creation, class loading, and callback registration.
 
+## Browser
+
+With Rust installed via `rustup`, install `wasm-pack` once with `cargo install wasm-pack --locked`. Build and serve the browser page from the repository root.
+
+```sh
+./build-web.sh
+./serve-web.sh
+```
+
+Open `http://127.0.0.1:8000/`. The page verifies that the browser can initialize the Wasm VM and load `MasaoConstruction.class`. The script puts the generated JavaScript, Wasm and class file in `web/pkg/`, so the HTTP server only needs to serve `web/`.
+
+## Wasm library
+
 Build the Wasm library from the same workspace.
 
 ```sh
