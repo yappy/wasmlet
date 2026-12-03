@@ -18,6 +18,8 @@ cargo run --locked -p testrun
 
 The runner logs AWT calls to the terminal. It uses a 512×320 dummy display and blank images, and the applet waits at the title screen without input. The runner exits automatically five seconds after the applet's `start()` callback returns. To run the `Hello` sample, use `cargo run --locked -p testrun -- --hello one two`.
 
+The runner uses the original applet parameters from `res/param/mc2/1.toml` by default. To select another game from 1 through 15, use `cargo run --locked -p testrun -- --game 10`, for example.
+
 Rust hosts install an `AwtHost` with `vm::jvm::load_awt` after loading the core classes. Browser hosts pass an `AwtCallbacks` object to `Vm.setAwtHost` once per VM. The callbacks are synchronous, so load browser assets in advance and queue repaint work for after the VM yields. The browser API currently exposes VM creation, class loading, and callback registration.
 
 Build the Wasm library from the same workspace.

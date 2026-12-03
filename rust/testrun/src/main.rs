@@ -1,12 +1,33 @@
+use clap::Parser;
 use std::time::{Duration, Instant};
 use vm::jvm::{self, JVM, RunStatus, ThreadId};
 
 mod console_awt;
 
+#[path = "../../fixtures/applet_parameters.rs"]
+mod applet_parameters;
 #[path = "../../fixtures/class_files.rs"]
 mod res;
 
 const MASAO_RUN_DURATION: Duration = Duration::from_secs(5);
+
+/// Run the original MasaoConstruction applet or the Hello sample.
+#[derive(Parser)]
+struct Args {
+    /// Select an MC2 game by number.
+    #[arg(
+        long,
+        value_name = "NUMBER",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u8).range(1..=applet_parameters::MC2_GAME_COUNT as i64),
+        conflicts_with = "hello"
+    )]
+    game: u8,
+
+    /// Run Hello with the remaining arguments.
+    #[arg(long, value_name = "ARGS", num_args = 0.., allow_hyphen_values = true)]
+    hello: Option<Vec<String>>,
+}
 
 fn run_until(
     vm: &mut JVM,
@@ -43,17 +64,13 @@ fn run_until(
     }
 }
 
-fn run_masao(jvm: &mut JVM) -> anyhow::Result<()> {
+fn run_masao(jvm: &mut JVM, game: usize) -> anyhow::Result<()> {
+    let parameters = applet_parameters::load_mc2(game)?;
     jvm::load_awt(jvm, console_awt::ConsoleAwt)?;
     for bin in res::MC_CLASS_FILES {
         jvm.load_class(bin)?;
     }
-    for (name, value) in [
-        ("filename_pattern", "pattern.gif"),
-        ("filename_title", "title.gif"),
-        ("filename_ending", "ending.gif"),
-        ("filename_gameover", "gameover.gif"),
-    ] {
+    for (name, value) in &parameters {
         jvm.set_applet_parameter(name, value);
     }
 
@@ -86,13 +103,12 @@ fn run_hello(jvm: &mut JVM, args: &[String]) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = Args::parse();
     let mut jvm = JVM::new();
     jvm::stdlib_load_core(&mut jvm);
 
-    match args.as_slice() {
-        [] => run_masao(&mut jvm),
-        [flag, args @ ..] if flag == "--hello" => run_hello(&mut jvm, args),
-        _ => anyhow::bail!("usage: testrun [--hello [args...]]"),
+    match args.hello {
+        Some(hello_args) => run_hello(&mut jvm, &hello_args),
+        None => run_masao(&mut jvm, usize::from(args.game)),
     }
 }
