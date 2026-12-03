@@ -1,8 +1,12 @@
 const status = document.querySelector("#status");
 
 try {
-  const { default: init, Vm } = await import("./pkg/rsmasao.js");
+  const { default: init, Vm, setLogLevel } = await import("./pkg/rsmasao.js");
   await init();
+  const logLevel = new URLSearchParams(window.location.search).get("log");
+  if (logLevel !== null) {
+    setLogLevel(logLevel);
+  }
 
   const classUrl = new URL("./pkg/MasaoConstruction.class", import.meta.url);
   const response = await fetch(classUrl);

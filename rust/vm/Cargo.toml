@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 anyhow.workspace = true
 bytes = "1.12.2"
+log.workspace = true

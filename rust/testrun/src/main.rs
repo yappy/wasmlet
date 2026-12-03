@@ -38,7 +38,7 @@ fn run_until(
     let now = || clock.elapsed();
     loop {
         if time_limit.is_some_and(|limit| now() >= limit) {
-            println!("testrun time limit reached");
+            log::info!("testrun time limit reached");
             return Ok(());
         }
         match vm.tick(now, 10_000) {
@@ -75,11 +75,11 @@ fn run_masao(jvm: &mut JVM, game: usize) -> anyhow::Result<()> {
     }
 
     let clock = Instant::now();
-    println!("Invoke MasaoConstruction.<init>()");
+    log::info!("Invoke MasaoConstruction.<init>()");
     let (applet, constructor) = jvm.construct("MasaoConstruction", "()V", &[])?;
     run_until(jvm, clock, Some(constructor), None)?;
     for signature in ["init()V", "start()V"] {
-        println!("Invoke MasaoConstruction.{signature}");
+        log::info!("Invoke MasaoConstruction.{signature}");
         let callback = jvm.invoke_instance(applet, signature, &[], true)?;
         run_until(jvm, clock, Some(callback), None)?;
     }
@@ -91,19 +91,24 @@ fn run_hello(jvm: &mut JVM, args: &[String]) -> anyhow::Result<()> {
         jvm.load_class(bin)?;
     }
     jvm.bind_native("Hello", "println(Ljava/lang/String;)V", |vm, args| {
-        println!("{}", vm.get_string(args[0])?);
+        let message = vm.get_string(args[0])?;
+        log::info!(target: "Hello", "{message}");
         Ok(())
     });
     let class = jvm.get_class("Hello")?;
     let method = class.get_method("main([Ljava/lang/String;)V")?;
     let args = jvm.string_array(args)?;
-    println!("Invoke Hello.main(String[] args)");
+    log::info!("Invoke Hello.main(String[] args)");
     jvm.invoke_static(class, method, &[args], false)?;
     run_until(jvm, Instant::now(), None, None)
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    simple_logger::SimpleLogger::new()
+        .with_level(log::LevelFilter::Info)
+        .env()
+        .init()?;
     let mut jvm = JVM::new();
     jvm::stdlib_load_core(&mut jvm);
 

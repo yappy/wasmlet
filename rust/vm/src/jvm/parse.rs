@@ -65,27 +65,27 @@ pub fn parse_class_file(mut p: &[u8]) -> anyhow::Result<JClass> {
 
     let minor_version = p.try_get_u16()?;
     let major_version = p.try_get_u16()?;
-    println!("{major_version}.{minor_version}");
+    log::debug!("Class file version: {major_version}.{minor_version}");
 
     let (next, cp) = parse_cp_info(p)?;
     p = next;
 
     let access_flags = p.try_get_u16()?;
-    println!("ACC: {access_flags}");
+    log::debug!("Access flags: {access_flags}");
 
     // must not 0
     let this_class = p.try_get_u16()?;
     let this_class = cp.get_class(this_class)?;
-    println!("this_class: {this_class}");
+    log::debug!("Class: {this_class}");
     // 0 only if java.lang.Object
     // we won't load java.lang.Object from class file
     // (will use native implementation)
     let super_class = p.try_get_u16()?;
-    let super_class = Some(cp.get_class(super_class)?);
-    println!("super_class: {}", super_class.as_ref().unwrap());
+    let super_class = cp.get_class(super_class)?;
+    log::debug!("Superclass: {super_class}");
 
     let interfaces_count = p.try_get_u16()?;
-    println!("interfaces_count: {interfaces_count}");
+    log::debug!("Interface count: {interfaces_count}");
     let mut interfaces = Vec::with_capacity(interfaces_count as usize);
     for _i in 0..interfaces_count {
         let iface = p.try_get_u16()?;
@@ -116,7 +116,7 @@ pub fn parse_class_file(mut p: &[u8]) -> anyhow::Result<JClass> {
         constant_pool: cp,
         access_flags,
         this_class,
-        super_class,
+        super_class: Some(super_class),
         interfaces,
         fields,
         methods,
@@ -205,7 +205,7 @@ enum ConstInfoRaw {
 
 fn parse_cp_info(mut p: &[u8]) -> anyhow::Result<(&[u8], ConstantPool)> {
     let constant_pool_count = p.try_get_u16()?;
-    println!("cp pool: {constant_pool_count}");
+    log::debug!("Constant pool count: {constant_pool_count}");
 
     // create Vec<ConstInfoRaw>
     let mut pool_raw = Vec::with_capacity(constant_pool_count as usize);
@@ -596,7 +596,7 @@ fn parse_attributes<'a>(
                 parse_attribute_constant_value(data, cp)?,
             )),
             "Code" => attributes.push(Attribute::Code(parse_attribute_code(data, cp)?)),
-            _ => println!("unknown attribute: {name}"),
+            _ => log::debug!("Ignoring class file attribute: {name}"),
         }
     }
 
@@ -669,8 +669,7 @@ fn parse_attribute_code(mut p: &[u8], cp: &ConstantPool) -> anyhow::Result<Code>
         });
     }
 
-    println!("  max_stack: {max_stack}, max_locals: {max_locals}, code_length: {code_length}");
-    println!("  code: {code_length} bytes");
+    log::debug!("Code: max_stack={max_stack}, max_locals={max_locals}, code_length={code_length}");
 
     parse_attributes(p, cp)?;
 

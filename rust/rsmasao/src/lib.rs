@@ -4,6 +4,28 @@ use awt::{AwtCallbacks, BrowserAwt};
 use vm::jvm::{JVM, stdlib_load_core};
 use wasm_bindgen::prelude::*;
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(start)]
+fn init_logging() -> Result<(), JsError> {
+    let level = if cfg!(debug_assertions) {
+        log::Level::Debug
+    } else {
+        log::Level::Info
+    };
+    console_log::init_with_level(level).map_err(|error| JsError::new(&error.to_string()))
+}
+
+/// Set the maximum level for logs sent to the JavaScript console.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = setLogLevel)]
+pub fn set_log_level(level: &str) -> Result<(), JsError> {
+    let level = level.parse().map_err(|_| {
+        JsError::new("Expected a log level of off, error, warn, info, debug, or trace")
+    })?;
+    log::set_max_level(level);
+    Ok(())
+}
+
 #[wasm_bindgen]
 pub struct Vm {
     jvm: JVM,

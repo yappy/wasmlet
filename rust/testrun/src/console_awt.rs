@@ -9,15 +9,16 @@ impl AwtHost for ConsoleAwt {
             width: 512,
             height: 320,
         };
-        println!(
+        log::info!(
             "[AWT] java/awt/Component.getSize() -> {}x{}",
-            size.width, size.height
+            size.width,
+            size.height
         );
         Ok(size)
     }
 
     fn document_base(&mut self, _: AwtObject) -> Result<Option<String>> {
-        println!("[AWT] java/applet/Applet.getDocumentBase()");
+        log::info!("[AWT] java/applet/Applet.getDocumentBase()");
         Ok(Some("file:///".into()))
     }
 
@@ -27,7 +28,7 @@ impl AwtHost for ConsoleAwt {
                 source: AwtImageSource::File { filename, .. },
                 ..
             } => {
-                println!(
+                log::info!(
                     "[AWT] java/applet/Applet.getImage({})",
                     filename.unwrap_or("<null>")
                 );
@@ -36,42 +37,47 @@ impl AwtHost for ConsoleAwt {
                 source: AwtImageSource::Blank(size),
                 ..
             } => {
-                println!(
+                log::info!(
                     "[AWT] java/awt/Component.createImage({}x{})",
-                    size.width, size.height
+                    size.width,
+                    size.height
                 );
             }
             AwtEvent::CreateImage {
                 source: AwtImageSource::Argb { size, .. },
                 ..
             } => {
-                println!(
+                log::info!(
                     "[AWT] java/awt/Component.createImage({}x{} ARGB)",
-                    size.width, size.height
+                    size.width,
+                    size.height
                 );
             }
-            AwtEvent::GetGraphics { .. } => println!("[AWT] java/awt/Image.getGraphics()"),
+            AwtEvent::GetGraphics { .. } => log::info!("[AWT] java/awt/Image.getGraphics()"),
             AwtEvent::SetColor { rgb: [r, g, b], .. } => {
-                println!("[AWT] java/awt/Graphics.setColor({r}, {g}, {b})");
+                log::info!("[AWT] java/awt/Graphics.setColor({r}, {g}, {b})");
             }
-            AwtEvent::FillRect { rect, .. } => println!(
+            AwtEvent::FillRect { rect, .. } => log::info!(
                 "[AWT] java/awt/Graphics.fillRect({}, {}, {}, {})",
-                rect.x, rect.y, rect.size.width, rect.size.height,
+                rect.x,
+                rect.y,
+                rect.size.width,
+                rect.size.height,
             ),
             AwtEvent::AddListener { kind, .. } => {
                 let method = match kind {
                     AwtListener::Key => "addKeyListener",
                     AwtListener::Mouse => "addMouseListener",
                 };
-                println!("[AWT] java/awt/Component.{method}()");
+                log::info!("[AWT] java/awt/Component.{method}()");
             }
             AwtEvent::TrackImage { id, .. } => {
-                println!("[AWT] java/awt/MediaTracker.addImage(id={id})")
+                log::info!("[AWT] java/awt/MediaTracker.addImage(id={id})")
             }
             AwtEvent::WaitForImages { id, .. } => {
-                println!("[AWT] java/awt/MediaTracker.waitForID({id})")
+                log::info!("[AWT] java/awt/MediaTracker.waitForID({id})")
             }
-            AwtEvent::Repaint { .. } => println!("[AWT] java/awt/Component.repaint()V"),
+            AwtEvent::Repaint { .. } => log::info!("[AWT] java/awt/Component.repaint()V"),
         }
         Ok(())
     }
@@ -83,12 +89,12 @@ impl AwtHost for ConsoleAwt {
         x: i32,
         y: i32,
     ) -> Result<bool> {
-        println!("[AWT] java/awt/Graphics.drawImage(x={x}, y={y})");
+        log::info!("[AWT] java/awt/Graphics.drawImage(x={x}, y={y})");
         Ok(image.is_some())
     }
 
     fn grab_pixels(&mut self, _: AwtObject, rect: AwtRect) -> Result<Option<Vec<u32>>> {
-        println!("[AWT] java/awt/image/PixelGrabber.grabPixels() -> blank image");
+        log::info!("[AWT] java/awt/image/PixelGrabber.grabPixels() -> blank image");
         Ok(Some(vec![0; rect.size.pixel_count()?]))
     }
 }

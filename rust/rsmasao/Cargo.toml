@@ -10,3 +10,7 @@ crate-type = ["cdylib"]
 anyhow.workspace = true
 vm = { path = "../vm" }
 wasm-bindgen = "0.2.130"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_log = "1.1.0"
+log.workspace = true
