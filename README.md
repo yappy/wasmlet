@@ -6,7 +6,7 @@ The Rust workspace is in `rust/`.
 | --- | --- |
 | `vm` | Java bytecode interpreter library |
 | `testrun` | Command-line runner for the original `MasaoConstruction` applet |
-| `rsmasao` | Browser-facing `cdylib` that exposes VM creation, class loading, and AWT host registration through `wasm-bindgen` |
+| `rsmasao` | Browser-facing `cdylib` that exposes VM creation, class loading, applet lifecycle, and AWT host registration through `wasm-bindgen` |
 
 From the repository root, enter the workspace to run the Rust tests and launch the applet.
 
@@ -22,7 +22,7 @@ The applet uses a 512×320 dummy display and blank images, and waits at the titl
 
 The runner uses the original applet parameters from `res/param/mc2/1.toml` by default. To select another game from 1 through 15, use `cargo run --locked -p testrun -- --game 10`, for example.
 
-Rust hosts install an `AwtHost` with `vm::jvm::load_awt` after loading the core classes. Browser hosts pass an `AwtCallbacks` object to `Vm.setAwtHost` once per VM. The callbacks are synchronous, so load browser assets in advance and queue repaint work for after the VM yields. The browser API currently exposes VM creation, class loading, and callback registration.
+Rust hosts install an `AwtHost` with `vm::jvm::load_awt` after loading the core classes. Browser hosts pass an `AwtCallbacks` object to `Vm.setAwtHost` once per VM. The callbacks are synchronous, so load browser assets in advance and queue repaint work for after the VM yields. Browser hosts pass a monotonic timestamp in milliseconds to the lifecycle methods and `Vm.tick`. The tick returns the delay before the next call or `undefined` when the VM is idle.
 
 ## Browser
 
@@ -36,7 +36,9 @@ WEB_PROFILE=release ./build-web.sh     # Release
 
 Both profiles write the generated JavaScript and Wasm to `web/pkg/`. The Wasm binary embeds the `res/jclass/mc2/` classes listed in `rust/fixtures/class_files.rs`.
 
-Open `http://127.0.0.1:8000/`. The page initializes the Wasm VM and loads all embedded Masao Construction classes. The browser console defaults to `debug` for debug builds and `info` for release builds. To override the level at runtime, open a URL such as `http://127.0.0.1:8000/?log=debug`. Supported levels are `off`, `error`, `warn`, `info`, `debug`, and `trace`. JavaScript hosts can also call `setLogLevel("debug")` after initializing the Wasm module.
+Open `http://127.0.0.1:8000/`. The page loads the embedded classes and calls the applet's `init()` and `start()` with the game 1 parameters. AWT calls produce console debug output and use a 512×320 dummy display and blank images. When the page is hidden by navigation, it calls `stop()` and `destroy()`. Returning through the browser's back-forward cache starts a fresh instance.
+
+VM logging defaults to `debug` for debug builds and `info` for release builds. To override the level at runtime, open a URL such as `http://127.0.0.1:8000/?log=debug`. Supported levels are `off`, `error`, `warn`, `info`, `debug`, and `trace`. JavaScript hosts can also call `setLogLevel("debug")` after initializing the Wasm module.
 
 ## Wasm library
 

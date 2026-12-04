@@ -1,12 +1,19 @@
 mod awt;
 
+use anyhow::Context;
 use awt::{AwtCallbacks, BrowserAwt};
-use vm::jvm::{JVM, stdlib_load_core};
+use std::time::Duration;
+use vm::jvm::{JVM, RunStatus, ThreadId, stdlib_load_core};
 use wasm_bindgen::prelude::*;
+
+#[path = "../../fixtures/applet_parameters.rs"]
+mod applet_parameters;
 
 #[allow(dead_code)]
 #[path = "../../fixtures/class_files.rs"]
 mod class_files;
+
+const TICK_BUDGET: usize = 10_000;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(start)]
@@ -33,6 +40,7 @@ pub fn set_log_level(level: &str) -> Result<(), JsError> {
 #[wasm_bindgen]
 pub struct Vm {
     jvm: JVM,
+    applet: Option<u32>,
 }
 
 #[wasm_bindgen]
@@ -41,7 +49,7 @@ impl Vm {
     pub fn new() -> Self {
         let mut jvm = JVM::new();
         stdlib_load_core(&mut jvm);
-        Self { jvm }
+        Self { jvm, applet: None }
     }
 
     /// Install the browser callbacks before running the applet.
@@ -65,4 +73,96 @@ impl Vm {
         }
         Ok(())
     }
+
+    /// Construct the embedded Masao applet and run its init callback.
+    #[wasm_bindgen(js_name = initApplet)]
+    pub fn init_applet(&mut self, now_ms: f64) -> Result<(), JsError> {
+        (|| {
+            anyhow::ensure!(self.applet.is_none(), "the applet is already initialized");
+            let now = browser_time(now_ms)?;
+            for (name, value) in applet_parameters::load_mc2(1)? {
+                self.jvm.set_applet_parameter(&name, &value);
+            }
+            let (applet, constructor) = self.jvm.construct("MasaoConstruction", "()V", &[])?;
+            self.run_callback(constructor, now)
+                .context("MasaoConstruction.<init>")?;
+            self.call_applet(applet, "init()V", now)?;
+            self.applet = Some(applet);
+            Ok(())
+        })()
+        .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = startApplet)]
+    pub fn start_applet(&mut self, now_ms: f64) -> Result<(), JsError> {
+        self.applet_callback("start()V", now_ms)
+    }
+
+    #[wasm_bindgen(js_name = stopApplet)]
+    pub fn stop_applet(&mut self, now_ms: f64) -> Result<(), JsError> {
+        self.applet_callback("stop()V", now_ms)
+    }
+
+    #[wasm_bindgen(js_name = destroyApplet)]
+    pub fn destroy_applet(&mut self, now_ms: f64) -> Result<(), JsError> {
+        self.applet_callback("destroy()V", now_ms)?;
+        self.applet = None;
+        Ok(())
+    }
+
+    /// Advance one Java thread. Return the delay in milliseconds before the next tick.
+    pub fn tick(&mut self, now_ms: f64) -> Result<Option<f64>, JsError> {
+        let now = browser_time(now_ms).map_err(js_error)?;
+        match self.jvm.tick(|| now, TICK_BUDGET) {
+            RunStatus::Ready => Ok(Some(0.0)),
+            RunStatus::WaitingUntil(deadline) => {
+                Ok(Some(deadline.saturating_sub(now).as_secs_f64() * 1_000.0))
+            }
+            RunStatus::Finished(_, result) => result.map(|_| Some(0.0)).map_err(js_error),
+            RunStatus::Idle => Ok(None),
+            RunStatus::Blocked => Err(JsError::new("all Java threads are blocked")),
+        }
+    }
+}
+
+impl Vm {
+    fn applet_callback(&mut self, signature: &str, now_ms: f64) -> Result<(), JsError> {
+        let applet = self
+            .applet
+            .ok_or_else(|| JsError::new("the applet is not initialized"))?;
+        let now = browser_time(now_ms).map_err(js_error)?;
+        self.call_applet(applet, signature, now).map_err(js_error)
+    }
+
+    fn call_applet(&mut self, applet: u32, signature: &str, now: Duration) -> anyhow::Result<()> {
+        (|| {
+            let callback = self.jvm.invoke_instance(applet, signature, &[], true)?;
+            self.run_callback(callback, now)
+        })()
+        .with_context(|| format!("MasaoConstruction.{signature}"))
+    }
+
+    // The embedded applet's lifecycle callbacks complete without waiting.
+    fn run_callback(&mut self, callback: ThreadId, now: Duration) -> anyhow::Result<()> {
+        loop {
+            match self.jvm.tick(|| now, TICK_BUDGET) {
+                RunStatus::Ready => {}
+                RunStatus::Finished(thread, result) if thread == callback => {
+                    return result.map(drop);
+                }
+                RunStatus::Finished(_, result) => {
+                    result?;
+                }
+                status => anyhow::bail!("Java callback did not finish: {status:?}"),
+            }
+        }
+    }
+}
+
+fn browser_time(now_ms: f64) -> anyhow::Result<Duration> {
+    Duration::try_from_secs_f64(now_ms / 1_000.0).context("invalid browser timestamp")
+}
+
+fn js_error(error: anyhow::Error) -> JsError {
+    JsError::new(&format!("{error:#}"))
 }
