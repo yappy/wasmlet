@@ -4,6 +4,10 @@ use awt::{AwtCallbacks, BrowserAwt};
 use vm::jvm::{JVM, stdlib_load_core};
 use wasm_bindgen::prelude::*;
 
+#[allow(dead_code)]
+#[path = "../../fixtures/class_files.rs"]
+mod class_files;
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(start)]
 fn init_logging() -> Result<(), JsError> {
@@ -52,5 +56,13 @@ impl Vm {
         self.jvm
             .load_class(bytes)
             .map_err(|error| JsError::new(&format!("{error:#}")))
+    }
+
+    #[wasm_bindgen(js_name = loadMasaoClasses)]
+    pub fn load_masao_classes(&mut self) -> Result<(), JsError> {
+        for bytes in class_files::MC_CLASS_FILES {
+            self.load_class(bytes)?;
+        }
+        Ok(())
     }
 }

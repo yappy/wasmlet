@@ -34,9 +34,9 @@ WEB_PROFILE=release ./build-web.sh     # Release
 ./serve-web.sh
 ```
 
-Both profiles write the generated JavaScript, Wasm, and class file to `web/pkg/`. Each build replaces the previous build in that directory.
+Both profiles write the generated JavaScript and Wasm to `web/pkg/`. The Wasm binary embeds the `res/jclass/mc2/` classes listed in `rust/fixtures/class_files.rs`.
 
-Open `http://127.0.0.1:8000/`. The page verifies that the browser can initialize the Wasm VM and load `MasaoConstruction.class`. The browser console defaults to `debug` for debug builds and `info` for release builds. To override the level at runtime, open a URL such as `http://127.0.0.1:8000/?log=debug`. Supported levels are `off`, `error`, `warn`, `info`, `debug`, and `trace`. JavaScript hosts can also call `setLogLevel("debug")` after initializing the Wasm module.
+Open `http://127.0.0.1:8000/`. The page initializes the Wasm VM and loads all embedded Masao Construction classes. The browser console defaults to `debug` for debug builds and `info` for release builds. To override the level at runtime, open a URL such as `http://127.0.0.1:8000/?log=debug`. Supported levels are `off`, `error`, `warn`, `info`, `debug`, and `trace`. JavaScript hosts can also call `setLogLevel("debug")` after initializing the Wasm module.
 
 ## Wasm library
 

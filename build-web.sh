@@ -19,7 +19,6 @@ fi
 
 rustup target add wasm32-unknown-unknown
 wasm-pack build rust/rsmasao --target web "$build_flag" --out-dir ../../web/pkg -- --locked
-cp -- res/jclass/mc2/MasaoConstruction.class web/pkg/
 
 echo "Serve the built page from the repository root with:"
 echo "  ./serve-web.sh"
