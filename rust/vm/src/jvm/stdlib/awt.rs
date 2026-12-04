@@ -352,6 +352,13 @@ fn load_graphics(jvm: &mut JVM, state: &Binding) {
     });
 }
 
+impl JVM {
+    /// Allocate a Graphics object for a surface managed by the host.
+    pub fn new_awt_graphics(&mut self) -> Result<AwtObject> {
+        new_object(self, GRAPHICS)
+    }
+}
+
 fn load_color(jvm: &mut JVM) {
     let colors = [
         ("black", 0x000000),

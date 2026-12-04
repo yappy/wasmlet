@@ -34,9 +34,9 @@ WEB_PROFILE=release ./build-web.sh     # Release
 ./serve-web.sh
 ```
 
-Both profiles write the generated JavaScript and Wasm to `web/pkg/`. The Wasm binary embeds the `res/jclass/mc2/` classes listed in `rust/fixtures/class_files.rs`.
+Both profiles write the generated JavaScript and Wasm to `web/pkg/`. The Wasm binary embeds the `res/jclass/mc2/` classes and the five GIFs from `original/mc2/` that the applet can request.
 
-Open `http://127.0.0.1:8000/`. The page loads the embedded classes and calls the applet's `init()` and `start()` with the game 1 parameters. AWT calls produce console debug output and use a 512×320 dummy display and blank images. When the page is hidden by navigation, it calls `stop()` and `destroy()`. Returning through the browser's back-forward cache starts a fresh instance.
+Open `http://127.0.0.1:8000/`. The page decodes the embedded GIFs before calling the applet's `init()` and `start()` with the game 1 parameters. The AWT host logs calls to the console, supplies image pixels to the VM, and renders to a 512×320 canvas. When the page is hidden by navigation, it calls `stop()` and `destroy()`. Returning through the browser's back-forward cache starts a fresh instance.
 
 VM logging defaults to `debug` for debug builds and `info` for release builds. To override the level at runtime, open a URL such as `http://127.0.0.1:8000/?log=debug`. Supported levels are `off`, `error`, `warn`, `info`, `debug`, and `trace`. JavaScript hosts can also call `setLogLevel("debug")` after initializing the Wasm module.
 

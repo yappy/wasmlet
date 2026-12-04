@@ -1,41 +1,30 @@
+import { createAwtHost, decodeMasaoImages } from "./awt.js";
+
 const status = document.querySelector("#status");
+const display = document.querySelector("#display");
 
-const awtCallbacks = {
-  getWidth: () => 512,
-  getHeight: () => 320,
-  getDocumentBase: () => document.baseURI,
-  loadImage() {},
-  createImage() {},
-  createArgbImage() {},
-  getGraphics() {},
-  drawImage: (_graphics, image) => image !== undefined,
-  setColor() {},
-  fillRect() {},
-  addKeyListener() {},
-  addMouseListener() {},
-  trackImage() {},
-  waitForImages() {},
-  repaint() {},
-  grabPixels: (_image, _x, _y, width, height) => new Uint32Array(width * height),
-};
-
-const loggingAwt = Object.fromEntries(
-  Object.entries(awtCallbacks).map(([name, callback]) => [
-    name,
-    (...args) => {
-      console.debug(`[AWT] ${name}`, ...args);
-      return callback(...args);
-    },
-  ]),
-);
+function logAwt(callbacks) {
+  return Object.fromEntries(
+    Object.entries(callbacks).map(([name, callback]) => [
+      name,
+      (...args) => {
+        console.debug(`[AWT] ${name}`, ...args);
+        return callback(...args);
+      },
+    ]),
+  );
+}
 
 try {
-  const { default: init, Vm, setLogLevel } = await import("./pkg/rsmasao.js");
+  const { default: init, Vm, setLogLevel, masaoImageNames, getMasaoImage } =
+    await import("./pkg/rsmasao.js");
   await init();
   const logLevel = new URLSearchParams(window.location.search).get("log");
   if (logLevel !== null) {
     setLogLevel(logLevel);
   }
+  status.textContent = "Decoding the Masao Construction images…";
+  const images = await decodeMasaoImages(masaoImageNames(), getMasaoImage);
 
   let applet;
   let timer;
@@ -45,7 +34,7 @@ try {
     if (applet === undefined) {
       return;
     }
-    const vm = applet;
+    const { vm } = applet;
     applet = undefined;
     try {
       vm.stopApplet(performance.now());
@@ -63,7 +52,12 @@ try {
 
   function tick() {
     try {
-      const delay = applet.tick(performance.now());
+      const { vm, graphics } = applet;
+      const delay = vm.tick(performance.now());
+      if (applet.repaintRequested) {
+        applet.repaintRequested = false;
+        vm.paintApplet(graphics, performance.now());
+      }
       if (delay !== undefined) {
         timer = setTimeout(tick, delay);
       }
@@ -76,11 +70,17 @@ try {
 
   function startApplet() {
     const vm = new Vm();
+    const running = { vm, graphics: undefined, repaintRequested: false };
     try {
-      vm.setAwtHost(loggingAwt);
+      const host = createAwtHost(display, images, () => {
+        running.repaintRequested = true;
+      });
+      vm.setAwtHost(logAwt(host.callbacks));
       vm.loadMasaoClasses();
+      running.graphics = vm.createGraphics();
+      host.setScreenGraphics(running.graphics);
       vm.initApplet(performance.now());
-      applet = vm;
+      applet = running;
       vm.startApplet(performance.now());
       timer = setTimeout(tick, 0);
       status.textContent = "The Masao Construction applet started.";
