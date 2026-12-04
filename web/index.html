@@ -5,11 +5,24 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>MasaoConstruction</title>
     <script type="module" src="./main.js"></script>
+    <style>
+      #display {
+        display: block;
+      }
+
+      #enlarge-display:checked ~ #display {
+        width: min(1024px, 100%);
+        height: auto;
+        image-rendering: pixelated;
+      }
+    </style>
   </head>
   <body>
     <main>
       <h1>MasaoConstruction</h1>
       <p id="status" role="status">Loading the Java VM…</p>
+      <input id="enlarge-display" type="checkbox">
+      <label for="enlarge-display">Enlarge display (up to 2×)</label>
       <canvas id="display" width="512" height="320" aria-label="Masao Construction game display"></canvas>
       <nav aria-label="Log level">
         Log level

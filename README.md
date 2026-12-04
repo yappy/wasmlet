@@ -38,6 +38,8 @@ Both profiles write the generated JavaScript and Wasm to `web/pkg/`. The Wasm bi
 
 Open `http://127.0.0.1:8000/`. The page decodes the embedded GIFs before calling the applet's `init()` and `start()` with the game 1 parameters. The AWT host logs calls to the console, supplies image pixels to the VM, and renders to a 512×320 canvas. When the page is hidden by navigation, it calls `stop()` and `destroy()`. Returning through the browser's back-forward cache starts a fresh instance.
 
+The display starts at its original size. Toggle **Enlarge display (up to 2×)** to scale the display to the available width, up to 1024×640, with sharp pixel edges. The applet continues running at 512×320 while you switch modes.
+
 VM logging defaults to `debug` for debug builds and `info` for release builds. To override the level at runtime, open a URL such as `http://127.0.0.1:8000/?log=debug`. Supported levels are `off`, `error`, `warn`, `info`, `debug`, and `trace`. JavaScript hosts can also call `setLogLevel("debug")` after initializing the Wasm module.
 
 ## Wasm library
