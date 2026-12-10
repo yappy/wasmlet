@@ -64,6 +64,9 @@ impl AwtHost for ConsoleAwt {
                 rect.size.width,
                 rect.size.height,
             ),
+            AwtEvent::DrawString { text, x, y, .. } => {
+                log::info!("[AWT] java/awt/Graphics.drawString({text:?}, {x}, {y})");
+            }
             AwtEvent::AddListener { kind, .. } => {
                 let method = match kind {
                     AwtListener::Key => "addKeyListener",

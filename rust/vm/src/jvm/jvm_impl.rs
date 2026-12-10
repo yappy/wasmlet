@@ -100,7 +100,7 @@ impl JVM {
         {
             let slots = match &field.constant_value {
                 None => [0; 2],
-                Some(JValue::Int(value)) => [field.jtype.narrow_field_slot(*value as u32), 0],
+                Some(JValue::Int(value)) => [field.jtype.narrow_slot(*value as u32), 0],
                 Some(JValue::Float(value)) => [value.to_bits(), 0],
                 Some(JValue::Long(value)) => wide_slots(*value as u64),
                 Some(JValue::Double(value)) => wide_slots(value.to_bits()),
@@ -247,6 +247,9 @@ impl JVM {
             "cannot instantiate {}",
             class.this_class
         );
+        if class.this_class.as_str() == "java/lang/String" {
+            return self.new_string(String::new());
+        }
         let mut fields = HashMap::new();
         for declaring_class in self.class_hierarchy(Rc::clone(&class))? {
             for field in declaring_class.fields.values() {
@@ -437,12 +440,15 @@ impl JVM {
             .heap
             .get_mut(object_index)
             .context("invalid heap reference")?;
-        let elements = match (object, component) {
-            (HeapObject::ReferenceArray(elements), None) => elements,
+        let (elements, store) = match (object, component) {
+            (HeapObject::ReferenceArray(elements), None) => (elements, store),
             (HeapObject::PrimitiveArray(element, elements), Some(component))
-                if element.ctype == component =>
+                if element.ctype == component
+                    // bastore also operates on boolean arrays.
+                    || (component == JComponentType::Byte
+                        && element.ctype == JComponentType::Boolean) =>
             {
-                elements
+                (elements, store.map(|value| element.narrow_slot(value)))
             }
             _ => anyhow::bail!("array element type does not match instruction"),
         };
@@ -946,6 +952,21 @@ impl JVM {
                     }
                     continue;
                 }
+                op::Op::Tableswitch {
+                    default,
+                    low,
+                    high,
+                    jump_offsets,
+                } => {
+                    let key = frame.pop(stack)? as i32;
+                    let offset = if (low..=high).contains(&key) {
+                        jump_offsets[(i64::from(key) - i64::from(low)) as usize]
+                    } else {
+                        default
+                    };
+                    frame.branch(pc, offset)?;
+                    continue;
+                }
                 op::Op::Lookupswitch {
                     default,
                     match_offsets,
@@ -1159,6 +1180,16 @@ impl JVM {
                 frame.push(stack, value)?;
                 ExecOpResult::Continue
             }
+            Op::Dup2X1 => {
+                let top = frame.pop(stack)?;
+                let second = frame.pop(stack)?;
+                let third = frame.pop(stack)?;
+                // The duplicated value or pair occupies two slots in both forms.
+                for slot in [second, top, third, second, top] {
+                    frame.push(stack, slot)?;
+                }
+                ExecOpResult::Continue
+            }
             Op::Pop => {
                 frame.pop(stack)?;
                 ExecOpResult::Continue
@@ -1172,6 +1203,20 @@ impl JVM {
                     _ => left.wrapping_sub(right),
                 };
                 frame.push(stack, value)?;
+                ExecOpResult::Continue
+            }
+            Op::Idiv | Op::Irem => {
+                let divisor = frame.pop(stack)? as i32;
+                let dividend = frame.pop(stack)? as i32;
+                if divisor == 0 {
+                    return Err(self.new_java_exception("java/lang/ArithmeticException"));
+                }
+                let value = if matches!(op, Op::Idiv) {
+                    dividend.wrapping_div(divisor)
+                } else {
+                    dividend.wrapping_rem(divisor)
+                };
+                frame.push(stack, value as u32)?;
                 ExecOpResult::Continue
             }
             Op::I2L => {
@@ -1252,19 +1297,15 @@ impl JVM {
                 frame.push(stack, value)?;
                 ExecOpResult::Continue
             }
-            Op::Aastore | Op::Iastore | Op::Sastore => {
+            Op::Aastore | Op::Iastore | Op::Bastore | Op::Sastore => {
                 let value = frame.pop(stack)?;
                 let index = frame.pop(stack)?;
                 let reference = frame.pop(stack)?;
                 let component = match op {
                     Op::Iastore => Some(JComponentType::Int),
+                    Op::Bastore => Some(JComponentType::Byte),
                     Op::Sastore => Some(JComponentType::Short),
                     _ => None,
-                };
-                let value = if matches!(op, Op::Sastore) {
-                    i32::from(value as i16) as u32
-                } else {
-                    value
                 };
                 self.access_array_slot(reference, index, component, Some(value))?;
                 ExecOpResult::Continue
@@ -1391,7 +1432,7 @@ impl JStackFrame {
         for slot in slots[..field_type.slot_count()].iter_mut().rev() {
             *slot = self.pop(stack)?;
         }
-        slots[0] = field_type.narrow_field_slot(slots[0]);
+        slots[0] = field_type.narrow_slot(slots[0]);
         Ok(slots)
     }
 
@@ -1637,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn original_masao_runs_a_headless_title_loop_and_receives_input() {
+    fn original_masao_runs_a_headless_title_loop_receives_input_and_initializes_stage() {
         use std::{
             cell::{Cell, RefCell},
             time::Duration,
@@ -1815,6 +1856,15 @@ mod tests {
             assert_eq!(read_field(&mut vm, mouse, "GameMouse", "click_xI"), 123);
             assert_eq!(read_field(&mut vm, mouse, "GameMouse", "click_yI"), 45);
         }
+
+        let main = read_field(&mut vm, applet, "MasaoConstruction", "mpLMainProgram;");
+        let init = vm.invoke_instance(main, "init2()V", &[], true).unwrap();
+        assert_eq!(run_entry(&mut vm, init).unwrap(), JavaReturn::Void);
+        let flags = read_field(&mut vm, main, "MainProgram", "stage_1up_f[Z");
+        let HeapObject::PrimitiveArray(_, slots) = vm.object(flags).unwrap() else {
+            panic!("expected stage flags to be a primitive array");
+        };
+        assert_eq!(slots.as_slice(), &[1, 1, 1]);
     }
 
     fn run_masao_startup(start: bool, parameter: Option<&str>) -> (JVM, Vec<u32>) {

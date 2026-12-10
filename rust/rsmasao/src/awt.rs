@@ -17,6 +17,7 @@ export interface AwtCallbacks {
     drawImage(graphics: number, image: number | undefined, x: number, y: number): boolean;
     setColor(graphics: number, r: number, g: number, b: number): void;
     fillRect(graphics: number, x: number, y: number, width: number, height: number): void;
+    drawString?(graphics: number, text: string, x: number, y: number, fontName: string, style: number, size: number): void;
     addKeyListener(component: number, listener: number): void;
     addMouseListener(component: number, listener: number): void;
     trackImage(tracker: number, image: number | undefined, id: number): void;
@@ -80,6 +81,19 @@ extern "C" {
         y: i32,
         width: i32,
         height: i32,
+    ) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, getter, structural, js_name = drawString)]
+    fn draw_string_callback(this: &AwtCallbacks) -> JsValue;
+    #[wasm_bindgen(method, structural, catch, js_name = drawString)]
+    fn draw_string(
+        this: &AwtCallbacks,
+        graphics: u32,
+        text: &str,
+        x: i32,
+        y: i32,
+        font_name: &str,
+        style: i32,
+        size: i32,
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(method, structural, catch, js_name = addKeyListener)]
     fn add_key_listener(this: &AwtCallbacks, component: u32, listener: u32) -> Result<(), JsValue>;
@@ -158,6 +172,22 @@ impl AwtHost for BrowserAwt {
                 rect.size.width,
                 rect.size.height,
             ),
+            AwtEvent::DrawString {
+                graphics,
+                text,
+                x,
+                y,
+                font_name,
+                style,
+                size,
+            } => {
+                let callback = callbacks.draw_string_callback();
+                if callback.is_null() || callback.is_undefined() {
+                    Ok(())
+                } else {
+                    callbacks.draw_string(graphics.id(), text, x, y, font_name, style, size)
+                }
+            }
             AwtEvent::AddListener {
                 component,
                 kind,

@@ -14,12 +14,13 @@ const INTEGER: &str = "java/lang/Integer";
 
 pub fn load_core(jvm: &mut JVM) {
     load_empty_constructor(jvm, OBJECT, None);
-    load_empty_constructor(jvm, "java/lang/String", Some(OBJECT));
     load_exceptions(jvm);
+    load_string(jvm);
     load_component(jvm);
     load_applet(jvm);
     load_thread(jvm);
     load_integer(jvm);
+    load_math(jvm);
     load_string_buffer(jvm);
     load_random(jvm);
 
@@ -111,6 +112,46 @@ fn load_applet(jvm: &mut JVM) {
             .transpose()?
             .unwrap_or(0);
         Ok(JavaReturn::One(reference))
+    });
+}
+
+fn load_string(jvm: &mut JVM) {
+    const STRING: &str = "java/lang/String";
+    load_class(
+        jvm,
+        STRING,
+        Some(OBJECT),
+        [],
+        [
+            native_method(0, "<init>", "()V"),
+            native_method(0, "length", "()I"),
+            native_method(0, "charAt", "(I)C"),
+        ],
+    );
+    jvm.bind_native(STRING, "<init>()V", |_, _| Ok(()));
+    jvm.bind_native_return(STRING, "length()I", |vm, args| {
+        Ok(JavaReturn::One(u32::try_from(
+            vm.get_string(args[0])?.encode_utf16().count(),
+        )?))
+    });
+    jvm.bind_native_return(STRING, "charAt(I)C", |vm, args| {
+        let unit = vm.get_string(args[0])?.encode_utf16().nth(args[1] as usize);
+        unit.map(|unit| JavaReturn::One(u32::from(unit)))
+            .ok_or_else(|| vm.new_java_exception("java/lang/StringIndexOutOfBoundsException"))
+    });
+}
+
+fn load_math(jvm: &mut JVM) {
+    const MATH: &str = "java/lang/Math";
+    load_class(
+        jvm,
+        MATH,
+        Some(OBJECT),
+        [],
+        [native_method(acc_method::STATIC, "abs", "(I)I")],
+    );
+    jvm.bind_native_return(MATH, "abs(I)I", |_, args| {
+        Ok(JavaReturn::One((args[0] as i32).wrapping_abs() as u32))
     });
 }
 
@@ -279,6 +320,7 @@ fn load_exceptions(jvm: &mut JVM) {
         ("Throwable", OBJECT),
         ("Exception", "java/lang/Throwable"),
         ("RuntimeException", "java/lang/Exception"),
+        ("ArithmeticException", "java/lang/RuntimeException"),
         ("IllegalArgumentException", "java/lang/RuntimeException"),
         (
             "IllegalThreadStateException",
@@ -291,6 +333,10 @@ fn load_exceptions(jvm: &mut JVM) {
         ("NullPointerException", "java/lang/RuntimeException"),
         ("NegativeArraySizeException", "java/lang/RuntimeException"),
         ("IndexOutOfBoundsException", "java/lang/RuntimeException"),
+        (
+            "StringIndexOutOfBoundsException",
+            "java/lang/IndexOutOfBoundsException",
+        ),
         (
             "ArrayIndexOutOfBoundsException",
             "java/lang/IndexOutOfBoundsException",

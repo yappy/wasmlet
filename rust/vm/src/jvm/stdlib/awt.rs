@@ -10,6 +10,7 @@ const DIMENSION: &str = "java/awt/Dimension";
 const IMAGE: &str = "java/awt/Image";
 const GRAPHICS: &str = "java/awt/Graphics";
 const COLOR: &str = "java/awt/Color";
+const FONT: &str = "java/awt/Font";
 const URL: &str = "java/net/URL";
 const MEDIA_TRACKER: &str = "java/awt/MediaTracker";
 const IMAGE_SOURCE: &str = "java/awt/image/MemoryImageSource";
@@ -86,6 +87,15 @@ pub enum AwtEvent<'a> {
         graphics: AwtObject,
         rect: AwtRect,
     },
+    DrawString {
+        graphics: AwtObject,
+        text: &'a str,
+        x: i32,
+        y: i32,
+        font_name: &'a str,
+        style: i32,
+        size: i32,
+    },
     AddListener {
         component: AwtObject,
         kind: AwtListener,
@@ -149,6 +159,7 @@ pub fn load_awt(jvm: &mut JVM, host: impl AwtHost + 'static) -> Result<()> {
     load_applet_images(jvm, &state);
     load_component_methods(jvm, &state);
     load_color(jvm);
+    load_font(jvm);
     load_graphics(jvm, &state);
     load_media_tracker(jvm, &state);
     load_pixel_classes(jvm, &state);
@@ -301,15 +312,21 @@ fn load_component_methods(jvm: &mut JVM, state: &Binding) {
 
 fn load_graphics(jvm: &mut JVM, state: &Binding) {
     let draw_image = "(Ljava/awt/Image;IILjava/awt/image/ImageObserver;)Z";
+    let font_key = (
+        Rc::new(GRAPHICS.to_owned()),
+        "fontLjava/awt/Font;".to_owned(),
+    );
     load_class(
         jvm,
         GRAPHICS,
         Some(OBJECT),
-        [],
+        [field(acc_field::PRIVATE, "font", "Ljava/awt/Font;")],
         [
             native_method(0, "drawImage", draw_image),
             native_method(0, "setColor", "(Ljava/awt/Color;)V"),
             native_method(0, "fillRect", "(IIII)V"),
+            native_method(0, "setFont", "(Ljava/awt/Font;)V"),
+            native_method(0, "drawString", "(Ljava/lang/String;II)V"),
         ],
     );
     bind(
@@ -349,6 +366,75 @@ fn load_graphics(jvm: &mut JVM, state: &Binding) {
             graphics: AwtObject(args[0]),
             rect: rect(&args[1..]),
         })
+    });
+    let graphics_font = font_key.clone();
+    jvm.bind_native(GRAPHICS, "setFont(Ljava/awt/Font;)V", move |vm, args| {
+        if args[1] != 0 {
+            vm.instance_field_slots(args[0], &graphics_font)?[0] = args[1];
+        }
+        Ok(())
+    });
+    let [name_key, style_key, size_key] = font_fields();
+    bind_void(
+        jvm,
+        state,
+        GRAPHICS,
+        "drawString(Ljava/lang/String;II)V",
+        move |state, vm, args| {
+            if args[1] == 0 {
+                return Err(vm.new_java_exception("java/lang/NullPointerException"));
+            }
+            let font = vm.instance_field_slots(args[0], &font_key)?[0];
+            let (name, style, size) = if font == 0 {
+                (0, 0, 12)
+            } else {
+                (
+                    vm.instance_field_slots(font, &name_key)?[0],
+                    vm.instance_field_slots(font, &style_key)?[0] as i32,
+                    vm.instance_field_slots(font, &size_key)?[0] as i32,
+                )
+            };
+            state.host.event(AwtEvent::DrawString {
+                graphics: AwtObject(args[0]),
+                text: vm.get_string(args[1])?,
+                x: args[2] as i32,
+                y: args[3] as i32,
+                font_name: if name == 0 {
+                    "Dialog"
+                } else {
+                    vm.get_string(name)?
+                },
+                style,
+                size,
+            })
+        },
+    );
+}
+
+fn font_fields() -> [InstanceFieldKey; 3] {
+    let class = Rc::new(FONT.to_owned());
+    ["nameLjava/lang/String;", "styleI", "sizeI"].map(|name| (Rc::clone(&class), name.to_owned()))
+}
+
+fn load_font(jvm: &mut JVM) {
+    load_class(
+        jvm,
+        FONT,
+        Some(OBJECT),
+        [
+            field(acc_field::PRIVATE, "name", "Ljava/lang/String;"),
+            field(acc_field::PRIVATE, "style", "I"),
+            field(acc_field::PRIVATE, "size", "I"),
+        ],
+        [native_method(0, "<init>", "(Ljava/lang/String;II)V")],
+    );
+    let fields = font_fields();
+    jvm.bind_native(FONT, "<init>(Ljava/lang/String;II)V", move |vm, args| {
+        let style = if args[2] <= 3 { args[2] } else { 0 };
+        for (key, value) in fields.iter().zip([args[1], style, args[3]]) {
+            vm.instance_field_slots(args[0], key)?[0] = value;
+        }
+        Ok(())
     });
 }
 

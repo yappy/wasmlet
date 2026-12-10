@@ -168,7 +168,7 @@ impl JType {
         Self { array_dim, ctype }
     }
 
-    fn narrow_field_slot(&self, value: u32) -> u32 {
+    fn narrow_slot(&self, value: u32) -> u32 {
         if self.array_dim != 0 {
             return value;
         }

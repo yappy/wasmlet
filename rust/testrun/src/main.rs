@@ -117,3 +117,123 @@ fn main() -> anyhow::Result<()> {
         None => run_masao(&mut jvm, usize::from(args.game)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, rc::Rc};
+    use vm::jvm::{AwtEvent, AwtHost, AwtListener, AwtObject, AwtRect, AwtSize};
+
+    #[derive(Clone, Default)]
+    struct AppletDisplay {
+        repaints: Rc<Cell<usize>>,
+        mouse: Rc<Cell<Option<u32>>>,
+        score_drawn: Rc<Cell<bool>>,
+    }
+
+    impl AwtHost for AppletDisplay {
+        fn component_size(&mut self, _: AwtObject) -> anyhow::Result<AwtSize> {
+            Ok(AwtSize {
+                width: 512,
+                height: 320,
+            })
+        }
+
+        fn document_base(&mut self, _: AwtObject) -> anyhow::Result<Option<String>> {
+            Ok(Some("file:///".to_owned()))
+        }
+
+        fn draw_image(
+            &mut self,
+            _: AwtObject,
+            image: Option<AwtObject>,
+            _: i32,
+            _: i32,
+        ) -> anyhow::Result<bool> {
+            Ok(image.is_some())
+        }
+
+        fn event(&mut self, event: AwtEvent<'_>) -> anyhow::Result<()> {
+            match event {
+                AwtEvent::Repaint { .. } => self.repaints.set(self.repaints.get() + 1),
+                AwtEvent::AddListener {
+                    kind: AwtListener::Mouse,
+                    listener,
+                    ..
+                } => {
+                    self.mouse.set(Some(listener.id()));
+                }
+                AwtEvent::DrawString {
+                    text,
+                    font_name,
+                    style,
+                    size,
+                    ..
+                } if text.contains("SCORE") => {
+                    assert_eq!((font_name, style, size), ("Dialog", 1, 14));
+                    self.score_drawn.set(true);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn grab_pixels(&mut self, _: AwtObject, rect: AwtRect) -> anyhow::Result<Option<Vec<u32>>> {
+            Ok(Some(vec![0; rect.size.pixel_count()?]))
+        }
+    }
+
+    #[test]
+    fn mouse_press_starts_the_original_game() -> anyhow::Result<()> {
+        let mut vm = JVM::new();
+        jvm::stdlib_load_core(&mut vm);
+        let display = AppletDisplay::default();
+        jvm::load_awt(&mut vm, display.clone())?;
+        for bytes in res::MC_CLASS_FILES {
+            vm.load_class(bytes)?;
+        }
+        for (name, value) in applet_parameters::load_mc2(1)? {
+            vm.set_applet_parameter(&name, &value);
+        }
+        let clock = Instant::now();
+        let (applet, constructor) = vm.construct("MasaoConstruction", "()V", &[])?;
+        run_until(&mut vm, clock, Some(constructor), None)?;
+        for signature in ["init()V", "start()V"] {
+            let callback = vm.invoke_instance(applet, signature, &[], true)?;
+            run_until(&mut vm, clock, Some(callback), None)?;
+        }
+
+        let mut now = clock.elapsed();
+        let mut last_frame = 0;
+        for _ in 0..20_000 {
+            match vm.tick(|| now, 10_000) {
+                RunStatus::Ready => {}
+                RunStatus::WaitingUntil(deadline) => now = deadline,
+                RunStatus::Finished(_, result) => {
+                    result?;
+                }
+                status => anyhow::bail!("unexpected scheduler status: {status:?}"),
+            }
+            let frame = display.repaints.get();
+            if frame == last_frame {
+                continue;
+            }
+            last_frame = frame;
+            match frame {
+                3 | 4 => {
+                    let listener = display
+                        .mouse
+                        .get()
+                        .expect("mouse listener must be registered");
+                    vm.queue_awt_mouse_event(listener, frame == 3, 100, 40)?;
+                }
+                100 => {
+                    assert!(display.score_drawn.get(), "the game never drew its score");
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        anyhow::bail!("game did not repaint 100 times");
+    }
+}

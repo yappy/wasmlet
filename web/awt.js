@@ -10,6 +10,14 @@ export async function decodeMasaoImages(names, getImage) {
   return new Map(images);
 }
 
+const awtFontFamilies = new Map([
+  ["dialog", "sans-serif"],
+  ["dialoginput", "monospace"],
+  ["monospaced", "monospace"],
+  ["sansserif", "sans-serif"],
+  ["serif", "serif"],
+]);
+
 function createCanvas(width, height) {
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -80,6 +88,19 @@ export function createAwtHost(display, decodedImages, requestRepaint) {
       const { context, color } = graphics.get(id);
       context.fillStyle = color;
       context.fillRect(x, y, width, height);
+    },
+    drawString(id, text, x, y, fontName, style, size) {
+      if (size <= 0) {
+        return;
+      }
+      const { context, color } = graphics.get(id);
+      const family = awtFontFamilies.get(fontName.toLowerCase())
+        ?? (fontName ? `${CSS.escape(fontName)}, sans-serif` : "sans-serif");
+      const slant = style & 2 ? "italic" : "normal";
+      const weight = style & 1 ? "bold" : "normal";
+      context.font = `${slant} ${weight} ${size}px ${family}`;
+      context.fillStyle = color;
+      context.fillText(text, x, y);
     },
     addKeyListener(_component, listener) {
       keyListeners.push(listener);

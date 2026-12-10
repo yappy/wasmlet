@@ -406,12 +406,16 @@ pub(super) fn next_op_at(bcode: &[u8], pc: usize) -> anyhow::Result<(Op, usize)>
         0x4e => Op::Astore3,
         0x4f => Op::Iastore,
         0x53 => Op::Aastore,
+        0x54 => Op::Bastore,
         0x56 => Op::Sastore,
         0x57 => Op::Pop,
         0x59 => Op::Dup,
+        0x5d => Op::Dup2X1,
         0x60 => Op::Iadd,
         0x64 => Op::Isub,
         0x68 => Op::Imul,
+        0x6c => Op::Idiv,
+        0x70 => Op::Irem,
         0x84 => Op::Iinc {
             index: rest.try_get_u8().context("invalid op")?,
             constant: rest.try_get_i8().context("invalid op")?,
@@ -456,23 +460,43 @@ pub(super) fn next_op_at(bcode: &[u8], pc: usize) -> anyhow::Result<(Op, usize)>
         0xa7 => Op::Goto {
             branch: rest.try_get_i16().context("invalid op")?,
         },
-        0xab => {
+        0xaa | 0xab => {
             // The default offset starts at a four-byte boundary in the method.
             let padding = 3 - pc % 4;
-            anyhow::ensure!(rest.len() >= padding, "truncated lookupswitch padding");
+            anyhow::ensure!(rest.len() >= padding, "truncated switch padding");
             rest.advance(padding);
             let default = rest.try_get_i32()?;
-            let npairs = rest.try_get_i32()?;
-            let count = usize::try_from(npairs).context("negative lookupswitch pair count")?;
-            anyhow::ensure!(count <= rest.len() / 8, "truncated lookupswitch pairs");
-            let mut match_offsets = Vec::with_capacity(count);
-            for _ in 0..count {
-                match_offsets.push((rest.try_get_i32()?, rest.try_get_i32()?));
-            }
-            Op::Lookupswitch {
-                default,
-                npairs,
-                match_offsets,
+            if opcode == 0xaa {
+                let low = rest.try_get_i32()?;
+                let high = rest.try_get_i32()?;
+                anyhow::ensure!(low <= high, "invalid tableswitch bounds");
+                let count = i64::from(high) - i64::from(low) + 1;
+                anyhow::ensure!(
+                    count <= (rest.len() / 4) as i64,
+                    "truncated tableswitch offsets"
+                );
+                let jump_offsets = (0..count)
+                    .map(|_| rest.try_get_i32())
+                    .collect::<Result<_, _>>()?;
+                Op::Tableswitch {
+                    default,
+                    low,
+                    high,
+                    jump_offsets,
+                }
+            } else {
+                let npairs = rest.try_get_i32()?;
+                let count = usize::try_from(npairs).context("negative lookupswitch pair count")?;
+                anyhow::ensure!(count <= rest.len() / 8, "truncated lookupswitch pairs");
+                let mut match_offsets = Vec::with_capacity(count);
+                for _ in 0..count {
+                    match_offsets.push((rest.try_get_i32()?, rest.try_get_i32()?));
+                }
+                Op::Lookupswitch {
+                    default,
+                    npairs,
+                    match_offsets,
+                }
             }
         }
         0xac => Op::Ireturn,

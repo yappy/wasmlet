@@ -74,11 +74,20 @@ try {
 
   function tick() {
     try {
-      const { vm, graphics } = applet;
-      const delay = vm.tick(performance.now());
+      const { vm, graphics, mouseEvents, mouseListeners } = applet;
+      const now = performance.now();
+      const delay = vm.tick(now);
       if (applet.repaintRequested) {
         applet.repaintRequested = false;
-        vm.paintApplet(graphics, performance.now());
+        vm.paintApplet(graphics, now);
+        // The applet polls the button once per game update. Give it one update
+        // between mouse transitions, even when both arrive in the same frame.
+        const mouseEvent = mouseEvents.shift();
+        if (mouseEvent !== undefined) {
+          for (const listener of mouseListeners) {
+            vm.dispatchMouseEvent(listener, ...mouseEvent, now);
+          }
+        }
       }
       if (delay !== undefined) {
         timer = setTimeout(tick, delay);
@@ -91,11 +100,12 @@ try {
   function startApplet() {
     const vm = new Vm();
     const input = new AbortController();
-    const running = { vm, input, graphics: undefined, repaintRequested: false };
+    const running = { vm, input, graphics: undefined, mouseEvents: [], repaintRequested: false };
     try {
       const host = createAwtHost(display, images, () => {
         running.repaintRequested = true;
       });
+      running.mouseListeners = host.mouseListeners;
       vm.setAwtHost(logAwt(host.callbacks));
       vm.loadMasaoClasses();
       running.graphics = vm.createGraphics();
@@ -104,11 +114,10 @@ try {
       applet = running;
       vm.startApplet(performance.now());
       const dispatchKey = vm.dispatchKeyEvent.bind(vm);
-      const dispatchMouse = vm.dispatchMouseEvent.bind(vm);
       bindAppletInput(
         display,
         (...args) => forwardInput(host.keyListeners, dispatchKey, ...args),
-        (...args) => forwardInput(host.mouseListeners, dispatchMouse, ...args),
+        (...args) => running.mouseEvents.push(args),
         input.signal,
       );
       timer = setTimeout(tick, 0);

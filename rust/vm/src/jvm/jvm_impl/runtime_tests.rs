@@ -102,6 +102,78 @@ fn run_static(
 }
 
 #[test]
+fn bastore_narrows_byte_and_boolean_values_and_checks_bounds() {
+    let mut vm = core_vm();
+    let bytecode = [
+        0x2a, // aload_0
+        0x1b, // iload_1
+        0x1c, // iload_2
+        0x54, // bastore
+        0xb1, // return
+    ];
+    load_class(
+        &mut vm,
+        "ArrayStore",
+        "java/lang/Object",
+        vec![],
+        [],
+        ["([BII)V", "([ZII)V"].map(|descriptor| {
+            java_method(
+                acc_method::STATIC,
+                "store",
+                descriptor,
+                3,
+                3,
+                &bytecode,
+                &[],
+            )
+        }),
+    );
+
+    for (component, signature, expected) in [
+        (
+            JComponentType::Byte,
+            "store([BII)V",
+            [127, (-128_i32) as u32],
+        ),
+        (JComponentType::Boolean, "store([ZII)V", [1, 0]),
+    ] {
+        let array = vm
+            .new_primitive_array(JType::scalar_of(component), 2)
+            .unwrap();
+        for (index, value) in [0x17f, 0x180].into_iter().enumerate() {
+            assert_eq!(
+                run_static(
+                    &mut vm,
+                    "ArrayStore",
+                    signature,
+                    &[array, index as u32, value]
+                )
+                .unwrap(),
+                JavaReturn::Void
+            );
+        }
+        let HeapObject::PrimitiveArray(_, slots) = vm.object(array).unwrap() else {
+            panic!("expected a primitive array");
+        };
+        assert_eq!(slots.as_slice(), expected);
+
+        for (reference, index, exception) in [
+            (0, u32::MAX, "java/lang/NullPointerException"),
+            (array, u32::MAX, "java/lang/ArrayIndexOutOfBoundsException"),
+            (array, 2, "java/lang/ArrayIndexOutOfBoundsException"),
+        ] {
+            let error =
+                run_static(&mut vm, "ArrayStore", signature, &[reference, index, 0]).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<JavaException>().unwrap().class,
+                exception
+            );
+        }
+    }
+}
+
+#[test]
 fn initializes_superclasses_and_dispatches_virtual_methods() {
     let mut vm = core_vm();
     let static_method = acc_method::STATIC;
