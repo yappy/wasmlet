@@ -24,6 +24,9 @@ impl AwtHost for ConsoleAwt {
 
     fn event(&mut self, event: AwtEvent<'_>) -> Result<()> {
         match event {
+            AwtEvent::ShowDocument { url } => {
+                log::info!("[AWT] java/applet/AppletContext.showDocument({url:?})");
+            }
             AwtEvent::CreateImage {
                 source: AwtImageSource::File { filename, .. },
                 ..

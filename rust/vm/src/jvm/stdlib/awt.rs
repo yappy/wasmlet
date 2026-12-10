@@ -12,6 +12,8 @@ const GRAPHICS: &str = "java/awt/Graphics";
 const COLOR: &str = "java/awt/Color";
 const FONT: &str = "java/awt/Font";
 const URL: &str = "java/net/URL";
+const APPLET_CONTEXT: &str = "java/applet/AppletContext";
+const HOST_APPLET_CONTEXT: &str = "wasmlet/AwtAppletContext";
 const MEDIA_TRACKER: &str = "java/awt/MediaTracker";
 const IMAGE_SOURCE: &str = "java/awt/image/MemoryImageSource";
 const PIXEL_GRABBER: &str = "java/awt/image/PixelGrabber";
@@ -71,6 +73,9 @@ pub enum AwtListener {
 }
 
 pub enum AwtEvent<'a> {
+    ShowDocument {
+        url: Option<&'a str>,
+    },
     CreateImage {
         image: AwtObject,
         source: AwtImageSource<'a>,
@@ -140,7 +145,7 @@ pub trait AwtHost {
 
 struct AwtState {
     host: Box<dyn AwtHost>,
-    document_bases: HashMap<u32, String>,
+    urls: HashMap<u32, String>,
     image_sources: HashMap<u32, PixelBuffer>,
     pixel_grabbers: HashMap<u32, (AwtObject, AwtRect, PixelBuffer)>,
 }
@@ -157,11 +162,12 @@ pub fn load_awt(jvm: &mut JVM, host: impl AwtHost + 'static) -> Result<()> {
     );
     let state = Rc::new(RefCell::new(AwtState {
         host: Box::new(host),
-        document_bases: HashMap::new(),
+        urls: HashMap::new(),
         image_sources: HashMap::new(),
         pixel_grabbers: HashMap::new(),
     }));
 
+    load_applet_urls(jvm, &state);
     load_applet_images(jvm, &state);
     load_component_methods(jvm, &state);
     load_color(jvm);
@@ -173,8 +179,84 @@ pub fn load_awt(jvm: &mut JVM, host: impl AwtHost + 'static) -> Result<()> {
     Ok(())
 }
 
+fn load_applet_urls(jvm: &mut JVM, state: &Binding) {
+    load_class(
+        jvm,
+        URL,
+        Some(OBJECT),
+        [],
+        [native_method(0, "<init>", "(Ljava/lang/String;)V")],
+    );
+    bind_void(
+        jvm,
+        state,
+        URL,
+        "<init>(Ljava/lang/String;)V",
+        |state, vm, args| {
+            if let Some(spec) = AwtObject::optional(args[1]) {
+                state
+                    .urls
+                    .insert(args[0], vm.get_string(spec.0)?.to_owned());
+            }
+            Ok(())
+        },
+    );
+    bind(
+        jvm,
+        state,
+        APPLET,
+        "getDocumentBase()Ljava/net/URL;",
+        |state, vm, args| {
+            let Some(base) = state.host.document_base(AwtObject(args[0]))? else {
+                return Ok(JavaReturn::One(0));
+            };
+            let url = new_object(vm, URL)?;
+            state.urls.insert(url.0, base);
+            Ok(JavaReturn::One(url.0))
+        },
+    );
+
+    let descriptor = "(Ljava/net/URL;)V";
+    let declaration = method_declaration(
+        acc_method::PUBLIC | acc_method::ABSTRACT,
+        "showDocument",
+        descriptor,
+    );
+    let mut interface = parse::define_native_class(
+        APPLET_CONTEXT,
+        Some(OBJECT),
+        HashMap::new(),
+        HashMap::from([(declaration.name_desc.clone(), declaration)]),
+    );
+    interface.access_flags = acc_class::PUBLIC | acc_class::INTERFACE | acc_class::ABSTRACT;
+    let implementation = native_method(0, "showDocument", descriptor);
+    let mut context = parse::define_native_class(
+        HOST_APPLET_CONTEXT,
+        Some(OBJECT),
+        HashMap::new(),
+        HashMap::from([(implementation.name_desc.clone(), implementation)]),
+    );
+    context.interfaces.push(Rc::clone(&interface.this_class));
+    jvm.load_native_class(interface);
+    jvm.load_native_class(context);
+    jvm.bind_native_return(
+        APPLET,
+        "getAppletContext()Ljava/applet/AppletContext;",
+        |vm, _| Ok(JavaReturn::One(new_object(vm, HOST_APPLET_CONTEXT)?.0)),
+    );
+    bind_void(
+        jvm,
+        state,
+        HOST_APPLET_CONTEXT,
+        "showDocument(Ljava/net/URL;)V",
+        |state, _, args| {
+            let url = state.urls.get(&args[1]).map(String::as_str);
+            state.host.event(AwtEvent::ShowDocument { url })
+        },
+    );
+}
+
 fn load_applet_images(jvm: &mut JVM, state: &Binding) {
-    load_class(jvm, URL, Some(OBJECT), [], []);
     load_class(
         jvm,
         IMAGE,
@@ -200,20 +282,6 @@ fn load_applet_images(jvm: &mut JVM, state: &Binding) {
         jvm,
         state,
         APPLET,
-        "getDocumentBase()Ljava/net/URL;",
-        |state, vm, args| {
-            let Some(base) = state.host.document_base(AwtObject(args[0]))? else {
-                return Ok(JavaReturn::One(0));
-            };
-            let url = new_object(vm, URL)?;
-            state.document_bases.insert(url.0, base);
-            Ok(JavaReturn::One(url.0))
-        },
-    );
-    bind(
-        jvm,
-        state,
-        APPLET,
         "getImage(Ljava/net/URL;Ljava/lang/String;)Ljava/awt/Image;",
         |state, vm, args| {
             let image = new_object(vm, IMAGE)?;
@@ -221,7 +289,7 @@ fn load_applet_images(jvm: &mut JVM, state: &Binding) {
                 .map(|name| vm.get_string(name.0))
                 .transpose()?;
             let source = AwtImageSource::File {
-                base: state.document_bases.get(&args[1]).map(String::as_str),
+                base: state.urls.get(&args[1]).map(String::as_str),
                 filename,
             };
             state.host.event(AwtEvent::CreateImage { image, source })?;

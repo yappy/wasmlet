@@ -210,6 +210,26 @@ impl JVM {
             .any(|class| class.this_class.as_str() == name))
     }
 
+    fn implements_interface(&self, class: Rc<JClass>, name: &str) -> anyhow::Result<bool> {
+        let mut pending: Vec<_> = self
+            .class_hierarchy(class)?
+            .iter()
+            .flat_map(|class| class.interfaces.iter().cloned())
+            .collect();
+        let mut visited = std::collections::HashSet::new();
+        while let Some(interface) = pending.pop() {
+            if interface.as_str() == name {
+                return Ok(true);
+            }
+            if visited.insert(Rc::clone(&interface))
+                && let Some(class) = self.classes.get(interface.as_str())
+            {
+                pending.extend(class.interfaces.iter().cloned());
+            }
+        }
+        Ok(false)
+    }
+
     fn reference_class(&self, reference: u32) -> anyhow::Result<Rc<JClass>> {
         match self.object(reference)? {
             HeapObject::Instance(instance) => Ok(Rc::clone(&instance.class)),
@@ -444,7 +464,7 @@ impl JVM {
             (HeapObject::ReferenceArray(elements), None) => (elements, store),
             (HeapObject::PrimitiveArray(element, elements), Some(component))
                 if element.ctype == component
-                    // bastore also operates on boolean arrays.
+                    // baload and bastore also operate on boolean arrays.
                     || (component == JComponentType::Byte
                         && element.ctype == JComponentType::Boolean) =>
             {
@@ -1035,15 +1055,29 @@ impl JVM {
         index: u16,
     ) -> anyhow::Result<ExecOpResult> {
         use op::Op;
-        let ConstInfo::Methodref {
-            class,
-            name,
-            descriptor,
-        } = frame.class.constant_pool.get(index)?
-        else {
-            anyhow::bail!("constant is not a class method reference");
+        let is_interface = matches!(op, Op::Invokeinterface { .. });
+        let (class, name, descriptor) = match frame.class.constant_pool.get(index)? {
+            ConstInfo::Methodref {
+                class,
+                name,
+                descriptor,
+            } if !is_interface => (class, name, descriptor),
+            ConstInfo::InterfaceMethodref {
+                class,
+                name,
+                descriptor,
+            } if is_interface => (class, name, descriptor),
+            _ if is_interface => anyhow::bail!("constant is not an interface method reference"),
+            _ => anyhow::bail!("constant is not a class method reference"),
         };
         let symbolic_class = self.get_class(class)?;
+        let symbolic_name = symbolic_class.this_class.as_str();
+        if is_interface {
+            anyhow::ensure!(
+                symbolic_class.access_flags & acc_class::INTERFACE != 0,
+                "{class} is not an interface"
+            );
+        }
         let signature = format!("{name}{descriptor}");
         let (declaring_class, method) = if matches!(op, Op::InvokeSpecial { .. }) {
             anyhow::ensure!(
@@ -1059,6 +1093,12 @@ impl JVM {
         };
         let is_static = matches!(op, Op::InvokeStatic { .. });
         let count = Self::argument_slots(&method, is_static)?;
+        if let Op::Invokeinterface { count: encoded, .. } = op {
+            anyhow::ensure!(
+                usize::from(encoded) == count,
+                "invalid invokeinterface argument count"
+            );
+        }
         if is_static && self.initialization_needed(thread, &declaring_class)? {
             return Ok(ExecOpResult::Initialize(declaring_class));
         }
@@ -1066,13 +1106,28 @@ impl JVM {
         for slot in locals.iter_mut().rev() {
             *slot = frame.pop(stack)?;
         }
-        let (target_class, target_method) = if is_static {
-            (declaring_class, method)
-        } else {
-            let receiver = self.nonnull(locals[0])?;
-            let receiver_class = self.reference_class(receiver)?;
+        if is_static {
+            return Ok(ExecOpResult::Invoke(declaring_class, method, locals));
+        }
+
+        let receiver = self.nonnull(locals[0])?;
+        let receiver_class = self.reference_class(receiver)?;
+        let (target_class, target_method) = if is_interface {
             anyhow::ensure!(
-                self.is_subclass(Rc::clone(&receiver_class), &symbolic_class.this_class)?,
+                self.implements_interface(Rc::clone(&receiver_class), symbolic_name)?,
+                "receiver does not implement {symbolic_name}"
+            );
+            let target = self.resolve_method(receiver_class, &signature)?;
+            let flags = target.1.access_flags;
+            anyhow::ensure!(
+                flags & (acc_method::PUBLIC | acc_method::STATIC | acc_method::ABSTRACT)
+                    == acc_method::PUBLIC,
+                "interface method {signature} has no public instance implementation"
+            );
+            target
+        } else {
+            anyhow::ensure!(
+                self.is_subclass(Rc::clone(&receiver_class), symbolic_name)?,
                 "receiver does not belong to the referenced class hierarchy"
             );
             if matches!(op, Op::InvokeVirtual { .. }) {
@@ -1109,9 +1164,7 @@ impl JVM {
                     ConstInfo::Double { bytes } => bytes.to_bits(),
                     _ => anyhow::bail!("invalid ldc2_w constant"),
                 };
-                for slot in wide_slots(bits) {
-                    frame.push(stack, slot)?;
-                }
+                frame.push_wide(stack, bits)?;
                 ExecOpResult::Continue
             }
             Op::Nop => ExecOpResult::Continue,
@@ -1180,6 +1233,15 @@ impl JVM {
                 frame.push(stack, value)?;
                 ExecOpResult::Continue
             }
+            Op::Dup2 => {
+                let top = frame.pop(stack)?;
+                let second = frame.pop(stack)?;
+                // A single category 2 value and a pair of category 1 values both use two slots.
+                for slot in [second, top, second, top] {
+                    frame.push(stack, slot)?;
+                }
+                ExecOpResult::Continue
+            }
             Op::Dup2X1 => {
                 let top = frame.pop(stack)?;
                 let second = frame.pop(stack)?;
@@ -1219,11 +1281,62 @@ impl JVM {
                 frame.push(stack, value as u32)?;
                 ExecOpResult::Continue
             }
+            Op::Fmul | Op::Fdiv => {
+                let right = f32::from_bits(frame.pop(stack)?);
+                let left = f32::from_bits(frame.pop(stack)?);
+                let result = if matches!(op, Op::Fmul) {
+                    left * right
+                } else {
+                    left / right
+                };
+                frame.push(stack, result.to_bits())?;
+                ExecOpResult::Continue
+            }
+            Op::Dmul | Op::Ddiv => {
+                let right = f64::from_bits(frame.pop_wide(stack)?);
+                let left = f64::from_bits(frame.pop_wide(stack)?);
+                let result = if matches!(op, Op::Dmul) {
+                    left * right
+                } else {
+                    left / right
+                };
+                frame.push_wide(stack, result.to_bits())?;
+                ExecOpResult::Continue
+            }
+            Op::Ineg | Op::I2S => {
+                let value = frame.pop(stack)? as i32;
+                let result = if matches!(op, Op::Ineg) {
+                    value.wrapping_neg()
+                } else {
+                    i32::from(value as i16)
+                };
+                frame.push(stack, result as u32)?;
+                ExecOpResult::Continue
+            }
             Op::I2L => {
                 let value = frame.pop(stack)? as i32;
-                for slot in wide_slots(i64::from(value) as u64) {
-                    frame.push(stack, slot)?;
-                }
+                frame.push_wide(stack, i64::from(value) as u64)?;
+                ExecOpResult::Continue
+            }
+            Op::I2F => {
+                let value = frame.pop(stack)? as i32;
+                frame.push(stack, (value as f32).to_bits())?;
+                ExecOpResult::Continue
+            }
+            Op::I2D => {
+                let value = frame.pop(stack)? as i32;
+                frame.push_wide(stack, f64::from(value).to_bits())?;
+                ExecOpResult::Continue
+            }
+            Op::F2D => {
+                let value = f32::from_bits(frame.pop(stack)?);
+                frame.push_wide(stack, f64::from(value).to_bits())?;
+                ExecOpResult::Continue
+            }
+            Op::D2I => {
+                let value = f64::from_bits(frame.pop_wide(stack)?);
+                // Both Java and Rust truncate toward zero, saturate, and convert NaN to zero.
+                frame.push(stack, (value as i32) as u32)?;
                 ExecOpResult::Continue
             }
             Op::Iload0
@@ -1273,6 +1386,36 @@ impl JVM {
                 stack[slot] = (stack[slot] as i32).wrapping_add(constant as i32) as u32;
                 ExecOpResult::Continue
             }
+            Op::Dload { .. } | Op::Dload0 | Op::Dload1 | Op::Dload2 | Op::Dload3 => {
+                let index = match op {
+                    Op::Dload { index } => u32::from(index),
+                    Op::Dload1 => 1,
+                    Op::Dload2 => 2,
+                    Op::Dload3 => 3,
+                    _ => 0,
+                };
+                let high = frame.local(index + 1)?;
+                let slots = [stack[high - 1], stack[high]];
+                for slot in slots {
+                    frame.push(stack, slot)?;
+                }
+                ExecOpResult::Continue
+            }
+            Op::Dstore { .. } | Op::Dstore0 | Op::Dstore1 | Op::Dstore2 | Op::Dstore3 => {
+                let index = match op {
+                    Op::Dstore { index } => u32::from(index),
+                    Op::Dstore1 => 1,
+                    Op::Dstore2 => 2,
+                    Op::Dstore3 => 3,
+                    _ => 0,
+                };
+                let high = frame.local(index + 1)?;
+                let upper = frame.pop(stack)?;
+                let lower = frame.pop(stack)?;
+                stack[high - 1] = lower;
+                stack[high] = upper;
+                ExecOpResult::Continue
+            }
             Op::Arraylength => {
                 let reference = self.nonnull(frame.pop(stack)?)?;
                 let length = match self.object(reference)? {
@@ -1285,11 +1428,12 @@ impl JVM {
                 frame.push(stack, u32::try_from(length)?)?;
                 ExecOpResult::Continue
             }
-            Op::Aaload | Op::Iaload | Op::Saload => {
+            Op::Aaload | Op::Iaload | Op::Baload | Op::Saload => {
                 let index = frame.pop(stack)?;
                 let reference = frame.pop(stack)?;
                 let component = match op {
                     Op::Iaload => Some(JComponentType::Int),
+                    Op::Baload => Some(JComponentType::Byte),
                     Op::Saload => Some(JComponentType::Short),
                     _ => None,
                 };
@@ -1391,7 +1535,8 @@ impl JVM {
             }
             Op::InvokeStatic { index }
             | Op::InvokeSpecial { index }
-            | Op::InvokeVirtual { index } => {
+            | Op::InvokeVirtual { index }
+            | Op::Invokeinterface { index, .. } => {
                 return self.exec_invoke(thread, stack, frame, op, index);
             }
             Op::Return => ExecOpResult::Return(frame.return_value(stack, 0)?),
@@ -1476,6 +1621,19 @@ impl JStackFrame {
         let value = self.peek(stack)?;
         self.sp -= 1;
         Ok(value)
+    }
+
+    fn push_wide(&mut self, stack: &mut [u32], bits: u64) -> anyhow::Result<()> {
+        for slot in wide_slots(bits) {
+            self.push(stack, slot)?;
+        }
+        Ok(())
+    }
+
+    fn pop_wide(&mut self, stack: &[u32]) -> anyhow::Result<u64> {
+        let high = self.pop(stack)?;
+        let low = self.pop(stack)?;
+        Ok((u64::from(high) << 32) | u64::from(low))
     }
 
     fn peek(&self, stack: &[u32]) -> anyhow::Result<u32> {

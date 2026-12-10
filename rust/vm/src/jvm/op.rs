@@ -376,6 +376,9 @@ pub(super) fn next_op_at(bcode: &[u8], pc: usize) -> anyhow::Result<(Op, usize)>
         0x15 => Op::Iload {
             index: rest.try_get_u8()?,
         },
+        0x18 => Op::Dload {
+            index: rest.try_get_u8()?,
+        },
         0x19 => Op::Aload {
             index: rest.try_get_u8()?,
         },
@@ -383,14 +386,22 @@ pub(super) fn next_op_at(bcode: &[u8], pc: usize) -> anyhow::Result<(Op, usize)>
         0x1b => Op::Iload1,
         0x1c => Op::Iload2,
         0x1d => Op::Iload3,
+        0x26 => Op::Dload0,
+        0x27 => Op::Dload1,
+        0x28 => Op::Dload2,
+        0x29 => Op::Dload3,
         0x2a => Op::Aload0,
         0x2b => Op::Aload1,
         0x2c => Op::Aload2,
         0x2d => Op::Aload3,
         0x2e => Op::Iaload,
         0x32 => Op::Aaload,
+        0x33 => Op::Baload,
         0x35 => Op::Saload,
         0x36 => Op::Istore {
+            index: rest.try_get_u8()?,
+        },
+        0x39 => Op::Dstore {
             index: rest.try_get_u8()?,
         },
         0x3a => Op::Astore {
@@ -400,6 +411,10 @@ pub(super) fn next_op_at(bcode: &[u8], pc: usize) -> anyhow::Result<(Op, usize)>
         0x3c => Op::Istore1,
         0x3d => Op::Istore2,
         0x3e => Op::Istore3,
+        0x47 => Op::Dstore0,
+        0x48 => Op::Dstore1,
+        0x49 => Op::Dstore2,
+        0x4a => Op::Dstore3,
         0x4b => Op::Astore0,
         0x4c => Op::Astore1,
         0x4d => Op::Astore2,
@@ -410,17 +425,28 @@ pub(super) fn next_op_at(bcode: &[u8], pc: usize) -> anyhow::Result<(Op, usize)>
         0x56 => Op::Sastore,
         0x57 => Op::Pop,
         0x59 => Op::Dup,
+        0x5c => Op::Dup2,
         0x5d => Op::Dup2X1,
         0x60 => Op::Iadd,
         0x64 => Op::Isub,
         0x68 => Op::Imul,
+        0x6a => Op::Fmul,
+        0x6b => Op::Dmul,
         0x6c => Op::Idiv,
+        0x6e => Op::Fdiv,
+        0x6f => Op::Ddiv,
         0x70 => Op::Irem,
+        0x74 => Op::Ineg,
         0x84 => Op::Iinc {
             index: rest.try_get_u8().context("invalid op")?,
             constant: rest.try_get_i8().context("invalid op")?,
         },
         0x85 => Op::I2L,
+        0x86 => Op::I2F,
+        0x87 => Op::I2D,
+        0x8d => Op::F2D,
+        0x8e => Op::D2I,
+        0x93 => Op::I2S,
         0x99 => Op::Ifeq {
             branch: rest.try_get_i16()?,
         },
@@ -528,6 +554,15 @@ pub(super) fn next_op_at(bcode: &[u8], pc: usize) -> anyhow::Result<(Op, usize)>
         0xb8 => {
             let index = rest.try_get_u16().context("invalid op")?;
             Op::InvokeStatic { index }
+        }
+        0xb9 => {
+            let index = rest.try_get_u16()?;
+            let count = rest.try_get_u8()?;
+            anyhow::ensure!(
+                count != 0 && rest.try_get_u8()? == 0,
+                "invalid invokeinterface operands"
+            );
+            Op::Invokeinterface { index, count }
         }
         0xbb => Op::New {
             index: rest.try_get_u16().context("invalid op")?,

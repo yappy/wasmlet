@@ -41,6 +41,9 @@ export function createAwtHost(display, decodedImages, requestRepaint) {
     getWidth: () => display.width,
     getHeight: () => display.height,
     getDocumentBase: () => document.baseURI,
+    showDocument(url) {
+      window.alert(url ? `Legacy applet link\n\n${url}` : "Legacy applet link");
+    },
     loadImage(id, _base, filename) {
       const image = decodedImages.get(filename);
       if (image === undefined) {

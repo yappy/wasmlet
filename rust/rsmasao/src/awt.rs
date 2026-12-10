@@ -9,6 +9,7 @@ export interface AwtCallbacks {
     getWidth(component: number): number;
     getHeight(component: number): number;
     getDocumentBase(applet: number): string | undefined;
+    showDocument?(url: string | undefined): void;
     loadImage(image: number, base: string | undefined, filename: string | undefined): void;
     createImage(image: number, width: number, height: number): void;
     /** A copy of the image pixels, packed as 0xAARRGGBB. */
@@ -40,6 +41,10 @@ extern "C" {
     fn height(this: &AwtCallbacks, component: u32) -> Result<i32, JsValue>;
     #[wasm_bindgen(method, structural, catch, js_name = getDocumentBase)]
     fn document_base(this: &AwtCallbacks, applet: u32) -> Result<Option<String>, JsValue>;
+    #[wasm_bindgen(method, getter, structural, js_name = showDocument)]
+    fn show_document_callback(this: &AwtCallbacks) -> JsValue;
+    #[wasm_bindgen(method, structural, catch, js_name = showDocument)]
+    fn show_document(this: &AwtCallbacks, url: Option<String>) -> Result<(), JsValue>;
     #[wasm_bindgen(method, structural, catch, js_name = loadImage)]
     fn load_image(
         this: &AwtCallbacks,
@@ -156,6 +161,14 @@ impl AwtHost for BrowserAwt {
     fn event(&mut self, event: AwtEvent<'_>) -> Result<()> {
         let callbacks = &self.0;
         match event {
+            AwtEvent::ShowDocument { url } => {
+                let callback = callbacks.show_document_callback();
+                if callback.is_null() || callback.is_undefined() {
+                    Ok(())
+                } else {
+                    callbacks.show_document(url.map(str::to_owned))
+                }
+            }
             AwtEvent::CreateImage { image, source } => match source {
                 AwtImageSource::File { base, filename } => callbacks.load_image(
                     image.id(),

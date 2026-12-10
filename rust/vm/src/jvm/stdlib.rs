@@ -96,6 +96,7 @@ fn load_applet(jvm: &mut JVM) {
             native_method(0, "<init>", "()V"),
             native_method(0, "getParameter", signature),
             native_method(0, "getDocumentBase", "()Ljava/net/URL;"),
+            native_method(0, "getAppletContext", "()Ljava/applet/AppletContext;"),
             native_method(
                 0,
                 "getImage",
@@ -351,10 +352,18 @@ fn load_exceptions(jvm: &mut JVM) {
 }
 
 fn native_method(flags: u16, name: &str, descriptor: &str) -> Rc<MethodInfo> {
+    method_declaration(
+        acc_method::PUBLIC | acc_method::NATIVE | flags,
+        name,
+        descriptor,
+    )
+}
+
+fn method_declaration(access_flags: u16, name: &str, descriptor: &str) -> Rc<MethodInfo> {
     let (param_types, ret_type) =
         desc::parse_method_desc(descriptor).expect("invalid native descriptor");
     Rc::new(MethodInfo {
-        access_flags: acc_method::PUBLIC | acc_method::NATIVE | flags,
+        access_flags,
         name: Rc::new(name.into()),
         descriptor: Rc::new(descriptor.into()),
         name_desc: format!("{name}{descriptor}"),
