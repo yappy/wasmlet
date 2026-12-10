@@ -44,7 +44,7 @@ Click the game display or focus it with Tab to use the keyboard. The browser for
 
 For a custom JavaScript host, pass the listener ID from `addKeyListener` to `vm.dispatchKeyEvent(listener, pressed, keyCode, keyChar, nowMs)`. Use AWT key codes and a UTF-16 code unit for `keyChar`, with `0xffff` for keys without a character. Pass the ID from `addMouseListener` to `vm.dispatchMouseEvent(listener, pressed, x, y, nowMs)`. Dispatch outside the synchronous AWT callbacks and use the same monotonic clock as `vm.tick`.
 
-VM logging defaults to `debug` for debug builds and `info` for release builds. To override the level at runtime, open a URL such as `http://127.0.0.1:8000/?log=debug`. Supported levels are `off`, `error`, `warn`, `info`, `debug`, and `trace`. JavaScript hosts can also call `setLogLevel("debug")` after initializing the Wasm module.
+The `log` URL parameter sets the level for both VM and JavaScript console logs. Supported levels are `off`, `error`, `warn`, `info`, `debug`, and `trace`. The browser logs AWT callbacks at `debug` or `trace`, and keeps error messages visible on the page at every level. Without the parameter, the browser logs AWT callbacks and the VM defaults to `debug` for debug builds and `info` for release builds. Custom JavaScript hosts can call `setLogLevel("debug")` to set the VM level after initializing the Wasm module.
 
 ## Wasm library
 

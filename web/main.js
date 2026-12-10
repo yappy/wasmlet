@@ -3,8 +3,12 @@ import { bindAppletInput } from "./input.js";
 
 const status = document.querySelector("#status");
 const display = document.querySelector("#display");
+const logLevel = new URLSearchParams(window.location.search).get("log")?.toLowerCase();
 
 function logAwt(callbacks) {
+  if (logLevel !== undefined && logLevel !== "debug" && logLevel !== "trace") {
+    return callbacks;
+  }
   return Object.fromEntries(
     Object.entries(callbacks).map(([name, callback]) => [
       name,
@@ -16,12 +20,17 @@ function logAwt(callbacks) {
   );
 }
 
+function logError(error) {
+  if (logLevel !== "off") {
+    console.error(error);
+  }
+}
+
 try {
   const { default: init, Vm, setLogLevel, masaoImageNames, getMasaoImage } =
     await import("./pkg/rsmasao.js");
   await init();
-  const logLevel = new URLSearchParams(window.location.search).get("log");
-  if (logLevel !== null) {
+  if (logLevel !== undefined) {
     setLogLevel(logLevel);
   }
   status.textContent = "Decoding the Masao Construction images…";
@@ -41,12 +50,12 @@ try {
     try {
       vm.stopApplet(performance.now());
     } catch (error) {
-      console.error(error);
+      logError(error);
     }
     try {
       vm.destroyApplet(performance.now());
     } catch (error) {
-      console.error(error);
+      logError(error);
     } finally {
       vm.free();
     }
@@ -55,7 +64,7 @@ try {
   function failApplet(error) {
     stopApplet();
     status.textContent = `The applet failed. ${error.message}`;
-    console.error(error);
+    logError(error);
   }
 
   function forwardInput(listeners, dispatch, ...args) {
@@ -129,7 +138,7 @@ try {
         stopApplet();
       }
       status.textContent = `Startup failed. Check the build and reload the page. ${error.message}`;
-      console.error(error);
+      logError(error);
     }
   }
 
@@ -142,5 +151,5 @@ try {
   startApplet();
 } catch (error) {
   status.textContent = `Startup failed. Check the build and reload the page. ${error.message}`;
-  console.error(error);
+  logError(error);
 }
