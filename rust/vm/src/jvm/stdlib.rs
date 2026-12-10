@@ -150,10 +150,18 @@ fn load_math(jvm: &mut JVM) {
         MATH,
         Some(OBJECT),
         [],
-        [native_method(acc_method::STATIC, "abs", "(I)I")],
+        [
+            native_method(acc_method::STATIC, "abs", "(I)I"),
+            native_method(acc_method::STATIC, "sqrt", "(D)D"),
+        ],
     );
     jvm.bind_native_return(MATH, "abs(I)I", |_, args| {
         Ok(JavaReturn::One((args[0] as i32).wrapping_abs() as u32))
+    });
+    jvm.bind_native_return(MATH, "sqrt(D)D", |_, args| {
+        let bits = u64::from(args[0]) | (u64::from(args[1]) << 32);
+        let result = f64::from_bits(bits).sqrt().to_bits();
+        Ok(JavaReturn::Two([result as u32, (result >> 32) as u32]))
     });
 }
 
