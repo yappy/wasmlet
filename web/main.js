@@ -1,4 +1,5 @@
 import { createAwtHost, decodeMasaoImages } from "./awt.js";
+import { bindAppletInput } from "./input.js";
 
 const status = document.querySelector("#status");
 const display = document.querySelector("#display");
@@ -34,8 +35,9 @@ try {
     if (applet === undefined) {
       return;
     }
-    const { vm } = applet;
+    const { vm, input } = applet;
     applet = undefined;
+    input.abort();
     try {
       vm.stopApplet(performance.now());
     } catch (error) {
@@ -47,6 +49,26 @@ try {
       console.error(error);
     } finally {
       vm.free();
+    }
+  }
+
+  function failApplet(error) {
+    stopApplet();
+    status.textContent = `The applet failed. ${error.message}`;
+    console.error(error);
+  }
+
+  function forwardInput(listeners, dispatch, ...args) {
+    if (listeners.length === 0) {
+      return;
+    }
+    try {
+      const now = performance.now();
+      listeners.forEach((listener) => dispatch(listener, ...args, now));
+      clearTimeout(timer);
+      timer = setTimeout(tick, 0);
+    } catch (error) {
+      failApplet(error);
     }
   }
 
@@ -62,15 +84,14 @@ try {
         timer = setTimeout(tick, delay);
       }
     } catch (error) {
-      stopApplet();
-      status.textContent = `The applet failed. ${error.message}`;
-      console.error(error);
+      failApplet(error);
     }
   }
 
   function startApplet() {
     const vm = new Vm();
-    const running = { vm, graphics: undefined, repaintRequested: false };
+    const input = new AbortController();
+    const running = { vm, input, graphics: undefined, repaintRequested: false };
     try {
       const host = createAwtHost(display, images, () => {
         running.repaintRequested = true;
@@ -82,8 +103,16 @@ try {
       vm.initApplet(performance.now());
       applet = running;
       vm.startApplet(performance.now());
+      const dispatchKey = vm.dispatchKeyEvent.bind(vm);
+      const dispatchMouse = vm.dispatchMouseEvent.bind(vm);
+      bindAppletInput(
+        display,
+        (...args) => forwardInput(host.keyListeners, dispatchKey, ...args),
+        (...args) => forwardInput(host.mouseListeners, dispatchMouse, ...args),
+        input.signal,
+      );
       timer = setTimeout(tick, 0);
-      status.textContent = "The Masao Construction applet started.";
+      status.textContent = "Click the game display or Tab to it to use the keyboard.";
     } catch (error) {
       if (applet === undefined) {
         vm.free();

@@ -146,6 +146,47 @@ impl Vm {
         self.applet_callback("paint(Ljava/awt/Graphics;)V", &[graphics], now_ms)
     }
 
+    /// Deliver a key press or release to an ID received by addKeyListener.
+    /// key_char is a UTF-16 code unit, or 0xffff for keys without a character.
+    #[wasm_bindgen(js_name = dispatchKeyEvent)]
+    pub fn dispatch_key_event(
+        &mut self,
+        listener: u32,
+        pressed: bool,
+        key_code: i32,
+        key_char: u16,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        (|| {
+            let now = browser_time(now_ms)?;
+            let callback = self
+                .jvm
+                .queue_awt_key_event(listener, pressed, key_code, key_char)?;
+            self.run_callback(callback, now)
+        })()
+        .context("dispatching AWT key event")
+        .map_err(js_error)
+    }
+
+    /// Deliver a mouse press or release to an ID received by addMouseListener.
+    #[wasm_bindgen(js_name = dispatchMouseEvent)]
+    pub fn dispatch_mouse_event(
+        &mut self,
+        listener: u32,
+        pressed: bool,
+        x: i32,
+        y: i32,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        (|| {
+            let now = browser_time(now_ms)?;
+            let callback = self.jvm.queue_awt_mouse_event(listener, pressed, x, y)?;
+            self.run_callback(callback, now)
+        })()
+        .context("dispatching AWT mouse event")
+        .map_err(js_error)
+    }
+
     /// Advance one Java thread. Return the delay in milliseconds before the next tick.
     pub fn tick(&mut self, now_ms: f64) -> Result<Option<f64>, JsError> {
         let now = browser_time(now_ms).map_err(js_error)?;
@@ -190,7 +231,7 @@ impl Vm {
         .with_context(|| format!("MasaoConstruction.{signature}"))
     }
 
-    // The embedded applet's lifecycle and paint callbacks complete without waiting.
+    // The embedded applet's lifecycle, paint, and input callbacks complete without waiting.
     fn run_callback(&mut self, callback: ThreadId, now: Duration) -> anyhow::Result<()> {
         loop {
             match self.jvm.tick(|| now, TICK_BUDGET) {

@@ -40,6 +40,10 @@ Open `http://127.0.0.1:8000/`. The page decodes the embedded GIFs before calling
 
 The display starts at its original size. Toggle **Enlarge display (up to 2×)** to scale the display to the available width, up to 1024×640, with sharp pixel edges. The applet continues running at 512×320 while you switch modes.
 
+Click the game display or focus it with Tab to use the keyboard. The browser forwards presses and releases for the arrow keys, Space, letters A–Z, digits, and the primary mouse button. Mouse coordinates use the applet's 512×320 pixel grid at either display size.
+
+For a custom JavaScript host, pass the listener ID from `addKeyListener` to `vm.dispatchKeyEvent(listener, pressed, keyCode, keyChar, nowMs)`. Use AWT key codes and a UTF-16 code unit for `keyChar`, with `0xffff` for keys without a character. Pass the ID from `addMouseListener` to `vm.dispatchMouseEvent(listener, pressed, x, y, nowMs)`. Dispatch outside the synchronous AWT callbacks and use the same monotonic clock as `vm.tick`.
+
 VM logging defaults to `debug` for debug builds and `info` for release builds. To override the level at runtime, open a URL such as `http://127.0.0.1:8000/?log=debug`. Supported levels are `off`, `error`, `warn`, `info`, `debug`, and `trace`. JavaScript hosts can also call `setLogLevel("debug")` after initializing the Wasm module.
 
 ## Wasm library

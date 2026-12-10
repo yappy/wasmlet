@@ -20,6 +20,8 @@ function createCanvas(width, height) {
 export function createAwtHost(display, decodedImages, requestRepaint) {
   const images = new Map();
   const graphics = new Map();
+  const keyListeners = [];
+  const mouseListeners = [];
   const readback = createCanvas(0, 0);
   const readbackContext = readback.getContext("2d", { willReadFrequently: true });
 
@@ -79,8 +81,12 @@ export function createAwtHost(display, decodedImages, requestRepaint) {
       context.fillStyle = color;
       context.fillRect(x, y, width, height);
     },
-    addKeyListener() {},
-    addMouseListener() {},
+    addKeyListener(_component, listener) {
+      keyListeners.push(listener);
+    },
+    addMouseListener(_component, listener) {
+      mouseListeners.push(listener);
+    },
     // loadImage only registers images that have already been decoded.
     trackImage() {},
     waitForImages() {},
@@ -108,6 +114,8 @@ export function createAwtHost(display, decodedImages, requestRepaint) {
 
   return {
     callbacks,
+    keyListeners,
+    mouseListeners,
     setScreenGraphics: (id) => setGraphics(id, display),
   };
 }

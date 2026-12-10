@@ -4,6 +4,8 @@ use anyhow::{Context, Result, ensure};
 
 use super::*;
 
+mod input;
+
 const DIMENSION: &str = "java/awt/Dimension";
 const IMAGE: &str = "java/awt/Image";
 const GRAPHICS: &str = "java/awt/Graphics";
@@ -150,9 +152,7 @@ pub fn load_awt(jvm: &mut JVM, host: impl AwtHost + 'static) -> Result<()> {
     load_graphics(jvm, &state);
     load_media_tracker(jvm, &state);
     load_pixel_classes(jvm, &state);
-    for class in ["java/awt/event/KeyAdapter", "java/awt/event/MouseAdapter"] {
-        load_empty_constructor(jvm, class, Some(OBJECT));
-    }
+    input::load(jvm);
     Ok(())
 }
 

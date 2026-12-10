@@ -1637,14 +1637,18 @@ mod tests {
     }
 
     #[test]
-    fn original_masao_runs_a_headless_title_loop() {
-        use std::{cell::Cell, time::Duration};
+    fn original_masao_runs_a_headless_title_loop_and_receives_input() {
+        use std::{
+            cell::{Cell, RefCell},
+            time::Duration,
+        };
 
         struct TestAwt {
             title: Option<AwtObject>,
             title_drawn: bool,
             sprites: usize,
             repaints: Rc<Cell<usize>>,
+            listeners: Rc<RefCell<Vec<(AwtListener, AwtObject)>>>,
         }
 
         impl AwtHost for TestAwt {
@@ -1694,6 +1698,9 @@ mod tests {
                         assert!(self.sprites > 0, "sprite pixels must reach the host");
                         self.repaints.set(self.repaints.get() + 1);
                     }
+                    AwtEvent::AddListener { kind, listener, .. } => {
+                        self.listeners.borrow_mut().push((kind, listener));
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -1733,6 +1740,7 @@ mod tests {
         let mut vm = JVM::new();
         stdlib::load_core(&mut vm);
         let repaints = Rc::new(Cell::new(0));
+        let listeners = Rc::new(RefCell::new(Vec::new()));
         load_awt(
             &mut vm,
             TestAwt {
@@ -1740,6 +1748,7 @@ mod tests {
                 title_drawn: false,
                 sprites: 0,
                 repaints: Rc::clone(&repaints),
+                listeners: Rc::clone(&listeners),
             },
         )
         .unwrap();
@@ -1762,10 +1771,50 @@ mod tests {
                 status => panic!("unexpected scheduler status: {status:?}"),
             }
             if repaints.get() == 3 {
-                return;
+                break;
             }
         }
-        panic!("title loop did not repaint three times");
+        assert_eq!(repaints.get(), 3, "title loop did not repaint three times");
+
+        let listeners = listeners.borrow();
+        let listener_id = |kind| {
+            listeners
+                .iter()
+                .find(|(registered, _)| *registered == kind)
+                .unwrap()
+                .1
+                .id()
+        };
+        let read_field = |vm: &mut JVM, object, class: &str, field: &str| {
+            vm.instance_field_slots(object, &(Rc::new(class.into()), field.into()))
+                .unwrap()[0]
+        };
+        let keyboard = listener_id(AwtListener::Key);
+        let mouse = listener_id(AwtListener::Mouse);
+        for pressed in [true, false] {
+            let callback = vm
+                .queue_awt_key_event(keyboard, pressed, 90, u16::from(b'z'))
+                .unwrap();
+            assert_eq!(run_entry(&mut vm, callback).unwrap(), JavaReturn::Void);
+            assert_eq!(
+                read_field(&mut vm, keyboard, "GameKey", "tr1_fZ"),
+                u32::from(pressed)
+            );
+            assert_eq!(read_field(&mut vm, keyboard, "GameKey", "key_codeI"), 90);
+            assert_eq!(
+                read_field(&mut vm, keyboard, "GameKey", "key_charC"),
+                u32::from(b'z')
+            );
+
+            let callback = vm.queue_awt_mouse_event(mouse, pressed, 123, 45).unwrap();
+            assert_eq!(run_entry(&mut vm, callback).unwrap(), JavaReturn::Void);
+            assert_eq!(
+                read_field(&mut vm, mouse, "GameMouse", "button_fZ"),
+                u32::from(pressed)
+            );
+            assert_eq!(read_field(&mut vm, mouse, "GameMouse", "click_xI"), 123);
+            assert_eq!(read_field(&mut vm, mouse, "GameMouse", "click_yI"), 45);
+        }
     }
 
     fn run_masao_startup(start: bool, parameter: Option<&str>) -> (JVM, Vec<u32>) {
