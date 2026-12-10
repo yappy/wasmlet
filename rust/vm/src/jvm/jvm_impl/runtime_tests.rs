@@ -102,6 +102,231 @@ fn run_static(
 }
 
 #[test]
+fn gc_reclaims_cycles_and_reuses_ids_after_the_last_root_is_removed() -> anyhow::Result<()> {
+    let mut vm = core_vm();
+    let edge = Rc::new(FieldInfo {
+        access_flags: 0,
+        name: Rc::new("edge".into()),
+        descriptor: Rc::new("[Ljava/lang/Object;".into()),
+        name_desc: "edge[Ljava/lang/Object;".into(),
+        constant_value: None,
+        jtype: desc::parse_field_desc("[Ljava/lang/Object;")?,
+    });
+    let root = Rc::new(FieldInfo {
+        access_flags: acc_field::STATIC,
+        name: Rc::new("root".into()),
+        descriptor: Rc::new("LNode;".into()),
+        name_desc: "rootLNode;".into(),
+        constant_value: None,
+        jtype: desc::parse_field_desc("LNode;")?,
+    });
+    load_class(
+        &mut vm,
+        "Node",
+        "java/lang/Object",
+        vec![],
+        [Rc::clone(&edge), Rc::clone(&root), static_int("number")],
+        [],
+    );
+    let class = vm.get_class("Node")?;
+    vm.prepare_static_fields(&class)?;
+
+    let dead = vm.intern_string(Rc::new("weak".into()))?;
+    let live = vm.intern_string(Rc::new("live".into()))?;
+    let node = vm.new_instance(Rc::clone(&class))?;
+    let children = vm.allocate(HeapObject::ReferenceArray(vec![live, node]))?;
+    vm.instance_field_slots(
+        node,
+        &(Rc::clone(&class.this_class), edge.name_desc.clone()),
+    )?[0] = children;
+    let fields = &mut vm.class_rt.get_mut("Node").unwrap().static_fields;
+    fields.get_mut(&root.name_desc).unwrap().values[0] = node;
+    fields.get_mut("numberI").unwrap().values[0] = dead;
+
+    vm.collect_garbage();
+    assert!(vm.object(node).is_ok());
+    assert!(vm.object(children).is_ok());
+    assert_eq!(vm.get_string(live)?, "live");
+    assert!(!vm.strings.contains_key(&"weak".to_owned()));
+    assert!(vm.object(dead).is_err());
+    assert_eq!(vm.new_string("reused".into())?, dead);
+
+    vm.retain_reference(node)?;
+    vm.retain_reference(node)?;
+    vm.class_rt
+        .get_mut("Node")
+        .unwrap()
+        .static_fields
+        .get_mut(&root.name_desc)
+        .unwrap()
+        .values[0] = 0;
+    vm.release_reference(node);
+    vm.collect_garbage();
+    assert_eq!(vm.get_string(live)?, "live");
+
+    vm.release_reference(node);
+    vm.collect_garbage();
+    assert!(vm.heap.iter().all(Option::is_none));
+    assert!(vm.strings.is_empty());
+    Ok(())
+}
+
+#[test]
+fn gc_preserves_pending_arguments_suspended_frames_and_return_values() -> anyhow::Result<()> {
+    let mut vm = core_vm();
+    load_class(
+        &mut vm,
+        "Driver",
+        "java/lang/Object",
+        vec![
+            ConstInfo::None,
+            ConstInfo::Long { bytes: 1 },
+            method_ref("java/lang/Thread", "sleep", "(J)V"),
+            method_ref("java/lang/String", "length", "()I"),
+        ],
+        [],
+        [java_method(
+            acc_method::STATIC,
+            "keep",
+            "(JLjava/lang/String;ILjava/lang/String;)Ljava/lang/String;",
+            5,
+            3,
+            &[
+                0x2c, 0x01, 0x4d, // Keep the first reference on the operand stack only.
+                0x14, 0, 1, 0xb8, 0, 2, // Sleep with both references in the frame.
+                0x19, 4, 0xb6, 0, 3, 0x57, // Read the second reference from a local.
+                0xb0,
+            ],
+            &[],
+        )],
+    );
+    let class = vm.get_class("Driver")?;
+    let method =
+        class.get_method("keep(JLjava/lang/String;ILjava/lang/String;)Ljava/lang/String;")?;
+    let operand = vm.new_string("operand".into())?;
+    let local = vm.new_string("local".into())?;
+    let primitive_bits = vm.new_string("garbage".into())?;
+    let thread = vm.invoke_static(
+        class,
+        method,
+        &[0, 0, operand, primitive_bits, local],
+        false,
+    )?;
+
+    vm.collect_garbage();
+    assert!(vm.object(primitive_bits).is_err());
+    let deadline = Duration::from_millis(1);
+    assert!(matches!(
+        vm.tick(|| Duration::ZERO, 100),
+        RunStatus::WaitingUntil(until) if until == deadline
+    ));
+    vm.allocated_since_gc = usize::MAX;
+    assert!(matches!(vm.tick(|| deadline, 4), RunStatus::Ready));
+
+    vm.collect_garbage();
+    assert!(vm.object(local).is_err());
+    assert!(matches!(
+        vm.tick(|| deadline, 100),
+        RunStatus::Finished(id, Ok(JavaReturn::One(value))) if id == thread && value == operand
+    ));
+    assert_eq!(vm.get_string(operand)?, "operand");
+    Ok(())
+}
+
+#[test]
+fn gc_traces_awt_buffers_and_releases_unreachable_host_resources() -> anyhow::Result<()> {
+    #[derive(Clone, Default)]
+    struct ImageHost(Rc<std::cell::RefCell<Vec<u32>>>);
+
+    impl AwtHost for ImageHost {
+        fn component_size(&mut self, _: AwtObject) -> anyhow::Result<AwtSize> {
+            unreachable!()
+        }
+
+        fn document_base(&mut self, _: AwtObject) -> anyhow::Result<Option<String>> {
+            unreachable!()
+        }
+
+        fn event(&mut self, event: AwtEvent<'_>) -> anyhow::Result<()> {
+            match event {
+                AwtEvent::CreateImage {
+                    source: AwtImageSource::Argb { pixels, .. },
+                    ..
+                } => {
+                    assert_eq!(pixels, &[0xff123456]);
+                }
+                AwtEvent::GetGraphics { .. } => {}
+                _ => panic!("unexpected AWT event"),
+            }
+            Ok(())
+        }
+
+        fn release_objects(&mut self, objects: &[u32]) {
+            self.0.borrow_mut().extend_from_slice(objects);
+        }
+
+        fn draw_image(
+            &mut self,
+            _: AwtObject,
+            _: Option<AwtObject>,
+            _: i32,
+            _: i32,
+        ) -> anyhow::Result<bool> {
+            unreachable!()
+        }
+
+        fn grab_pixels(&mut self, _: AwtObject, _: AwtRect) -> anyhow::Result<Option<Vec<u32>>> {
+            unreachable!()
+        }
+    }
+
+    let mut vm = core_vm();
+    let host = ImageHost::default();
+    load_awt(&mut vm, host.clone())?;
+    let component = vm.new_instance(vm.get_class("java/applet/Applet")?)?;
+    vm.retain_reference(component)?;
+    let pixels = vm.new_primitive_array(JType::scalar_of(JComponentType::Int), 1)?;
+    vm.int_array_mut(pixels)?[0] = 0xff123456;
+    let (source, constructor) = vm.construct(
+        "java/awt/image/MemoryImageSource",
+        "(II[III)V",
+        &[1, 1, pixels, 0, 1],
+    )?;
+    vm.retain_reference(source)?;
+    super::tests::run_entry(&mut vm, constructor)?;
+    vm.collect_garbage();
+
+    let call = vm.invoke_instance(
+        component,
+        "createImage(Ljava/awt/image/ImageProducer;)Ljava/awt/Image;",
+        &[source],
+        false,
+    )?;
+    let JavaReturn::One(image) = super::tests::run_entry(&mut vm, call)? else {
+        panic!("expected an Image");
+    };
+    let call = vm.invoke_instance(image, "getGraphics()Ljava/awt/Graphics;", &[], false)?;
+    let JavaReturn::One(graphics) = super::tests::run_entry(&mut vm, call)? else {
+        panic!("expected a Graphics");
+    };
+    vm.retain_reference(graphics)?;
+    vm.release_reference(source);
+    vm.collect_garbage();
+    assert!(vm.object(pixels).is_err());
+    assert!(vm.object(image).is_ok());
+    assert!(host.0.borrow().is_empty());
+
+    vm.release_reference(graphics);
+    vm.collect_garbage();
+    assert!(vm.object(image).is_err());
+    assert!(vm.object(graphics).is_err());
+    let mut released = host.0.borrow().clone();
+    released.sort_unstable();
+    assert_eq!(released, [image, graphics]);
+    Ok(())
+}
+
+#[test]
 fn applet_show_document_dispatches_to_the_host() {
     #[derive(Clone, Default)]
     struct LinkHost(Rc<std::cell::RefCell<Vec<Option<String>>>>);
@@ -530,7 +755,8 @@ fn initializes_superclasses_and_dispatches_virtual_methods() {
         .unwrap()
         .static_fields
         .get_mut("valueI")
-        .unwrap()[0] = 20;
+        .unwrap()
+        .values[0] = 20;
     assert_eq!(
         run_static(&mut vm, "Child", "readStatic()I", &[]).unwrap(),
         JavaReturn::One(20)

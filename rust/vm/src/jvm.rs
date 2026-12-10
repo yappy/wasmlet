@@ -1,4 +1,5 @@
 mod desc;
+mod gc;
 mod jvm_impl;
 mod op;
 mod parse;
@@ -19,9 +20,14 @@ pub use stdlib::{
 pub struct JVM {
     classes: HashMap<String, Rc<JClass>>,
     class_rt: HashMap<String, JClassRuntimeInfo>,
-    /// Interned string references. Zero is reserved for null.
+    /// Weak cache of interned strings. Zero is reserved for null.
     strings: HashMap<Rc<String>, u32>,
-    heap: Vec<HeapObject>,
+    heap: Vec<Option<HeapObject>>,
+    free_objects: Vec<u32>,
+    allocated_since_gc: usize,
+    host_roots: HashMap<u32, usize>,
+    in_tick: bool,
+    awt: Option<stdlib::AwtBinding>,
     native_methods: HashMap<(String, String), NativeBinding>,
     applet_parameters: HashMap<String, Rc<String>>,
     next_thread_id: u64,
@@ -40,7 +46,12 @@ enum HeapObject {
 struct Instance {
     class: Rc<JClass>,
     // Include the declaring class so a field hidden by a subclass has its own slots.
-    fields: HashMap<InstanceFieldKey, [u32; 2]>,
+    fields: HashMap<InstanceFieldKey, FieldSlots>,
+}
+
+struct FieldSlots {
+    values: [u32; 2],
+    is_reference: bool,
 }
 
 type InstanceFieldKey = (Rc<String>, String);
@@ -86,14 +97,37 @@ impl JavaReturn {
 #[derive(Debug)]
 struct JThreadContext {
     id: ThreadId,
-    stack: Vec<u32>,
+    stack: Vec<Slot>,
     frames: Vec<JStackFrame>,
     entry: Option<EntryCall>,
     entry_result: JavaReturn,
+    entry_result_is_reference: bool,
     initializers: Vec<ClassInitializer>,
     // When requested for lifecycle callbacks, hold spawned threads until this
     // entry returns or first blocks.
     deferred_threads: Option<Vec<JThreadContext>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Primitive(u32),
+    Reference(u32),
+}
+
+impl Slot {
+    fn bits(self) -> u32 {
+        match self {
+            Self::Primitive(bits) | Self::Reference(bits) => bits,
+        }
+    }
+
+    fn typed(bits: u32, is_reference: bool) -> Self {
+        if is_reference {
+            Self::Reference(bits)
+        } else {
+            Self::Primitive(bits)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -148,6 +182,10 @@ struct JType {
 }
 
 impl JType {
+    fn is_reference(&self) -> bool {
+        self.array_dim != 0 || matches!(self.ctype, JComponentType::Object(_))
+    }
+
     fn slot_count(&self) -> usize {
         if self.array_dim == 0
             && matches!(self.ctype, JComponentType::Long | JComponentType::Double)
@@ -281,7 +319,7 @@ pub struct JClass {
 #[derive(Default)]
 struct JClassRuntimeInfo {
     initialization: Initialization,
-    static_fields: HashMap<String, [u32; 2]>,
+    static_fields: HashMap<String, FieldSlots>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

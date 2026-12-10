@@ -2,6 +2,7 @@ use super::*;
 
 mod awt;
 
+pub(super) use awt::Binding as AwtBinding;
 pub use awt::{
     AwtEvent, AwtHost, AwtImageSource, AwtListener, AwtObject, AwtRect, AwtSize, load_awt,
 };

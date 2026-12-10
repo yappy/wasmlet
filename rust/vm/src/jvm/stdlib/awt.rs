@@ -1,4 +1,4 @@
-use std::{borrow::Cow, cell::RefCell, ops::Range};
+use std::{borrow::Cow, cell::RefCell, collections::HashSet, ops::Range};
 
 use anyhow::{Context, Result, ensure};
 
@@ -18,7 +18,7 @@ const MEDIA_TRACKER: &str = "java/awt/MediaTracker";
 const IMAGE_SOURCE: &str = "java/awt/image/MemoryImageSource";
 const PIXEL_GRABBER: &str = "java/awt/image/PixelGrabber";
 
-/// Identity of a Java object within this VM, usable as a key for host resources.
+/// Identity of a live Java object within this VM, usable as a key for host resources.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct AwtObject(u32);
 
@@ -132,6 +132,8 @@ pub trait AwtHost {
     fn component_size(&mut self, component: AwtObject) -> Result<AwtSize>;
     fn document_base(&mut self, applet: AwtObject) -> Result<Option<String>>;
     fn event(&mut self, event: AwtEvent<'_>) -> Result<()>;
+    /// Drop host resources for collected objects. The VM may reuse these IDs.
+    fn release_objects(&mut self, _objects: &[u32]) {}
     fn draw_image(
         &mut self,
         graphics: AwtObject,
@@ -143,14 +145,49 @@ pub trait AwtHost {
     fn grab_pixels(&mut self, image: AwtObject, rect: AwtRect) -> Result<Option<Vec<u32>>>;
 }
 
-struct AwtState {
+pub(in crate::jvm) struct AwtState {
     host: Box<dyn AwtHost>,
     urls: HashMap<u32, String>,
     image_sources: HashMap<u32, PixelBuffer>,
     pixel_grabbers: HashMap<u32, (AwtObject, AwtRect, PixelBuffer)>,
+    references: HashMap<u32, Vec<u32>>,
+    host_objects: HashSet<u32>,
 }
 
-type Binding = Rc<RefCell<AwtState>>;
+pub(in crate::jvm) type Binding = Rc<RefCell<AwtState>>;
+
+impl AwtState {
+    pub(in crate::jvm) fn trace(&self, owner: u32, pending: &mut Vec<u32>) {
+        if let Some(buffer) = self.image_sources.get(&owner) {
+            pending.push(buffer.array);
+        }
+        if let Some((image, _, buffer)) = self.pixel_grabbers.get(&owner) {
+            pending.extend([image.id(), buffer.array]);
+        }
+        if let Some(references) = self.references.get(&owner) {
+            pending.extend(references);
+        }
+    }
+
+    pub(in crate::jvm) fn sweep(&mut self, is_live: impl Fn(u32) -> bool) {
+        self.urls.retain(|owner, _| is_live(*owner));
+        self.image_sources.retain(|owner, _| is_live(*owner));
+        self.pixel_grabbers.retain(|owner, _| is_live(*owner));
+        self.references.retain(|owner, _| is_live(*owner));
+        let mut released = Vec::new();
+        self.host_objects.retain(|owner| {
+            if is_live(*owner) {
+                true
+            } else {
+                released.push(*owner);
+                false
+            }
+        });
+        if !released.is_empty() {
+            self.host.release_objects(&released);
+        }
+    }
+}
 
 /// Install a host for the lifetime of a VM, after loading the core classes.
 pub fn load_awt(jvm: &mut JVM, host: impl AwtHost + 'static) -> Result<()> {
@@ -165,6 +202,8 @@ pub fn load_awt(jvm: &mut JVM, host: impl AwtHost + 'static) -> Result<()> {
         urls: HashMap::new(),
         image_sources: HashMap::new(),
         pixel_grabbers: HashMap::new(),
+        references: HashMap::new(),
+        host_objects: HashSet::new(),
     }));
 
     load_applet_urls(jvm, &state);
@@ -176,6 +215,7 @@ pub fn load_awt(jvm: &mut JVM, host: impl AwtHost + 'static) -> Result<()> {
     load_media_tracker(jvm, &state);
     load_pixel_classes(jvm, &state);
     input::load(jvm);
+    jvm.awt = Some(state);
     Ok(())
 }
 
@@ -271,6 +311,8 @@ fn load_applet_images(jvm: &mut JVM, state: &Binding) {
         "getGraphics()Ljava/awt/Graphics;",
         |state, vm, args| {
             let graphics = new_object(vm, GRAPHICS)?;
+            state.host_objects.insert(graphics.id());
+            state.references.insert(graphics.id(), vec![args[0]]);
             state.host.event(AwtEvent::GetGraphics {
                 graphics,
                 image: AwtObject(args[0]),
@@ -285,6 +327,7 @@ fn load_applet_images(jvm: &mut JVM, state: &Binding) {
         "getImage(Ljava/net/URL;Ljava/lang/String;)Ljava/awt/Image;",
         |state, vm, args| {
             let image = new_object(vm, IMAGE)?;
+            state.host_objects.insert(image.id());
             let filename = AwtObject::optional(args[2])
                 .map(|name| vm.get_string(name.0))
                 .transpose()?;
@@ -331,6 +374,7 @@ fn load_component_methods(jvm: &mut JVM, state: &Binding) {
         "createImage(II)Ljava/awt/Image;",
         |state, vm, args| {
             let image = new_object(vm, IMAGE)?;
+            state.host_objects.insert(image.id());
             let source = AwtImageSource::Blank(size(&args[1..]));
             state.host.event(AwtEvent::CreateImage { image, source })?;
             Ok(JavaReturn::One(image.0))
@@ -347,6 +391,7 @@ fn load_component_methods(jvm: &mut JVM, state: &Binding) {
                 .get(&args[1])
                 .context("unsupported image producer")?;
             let image = new_object(vm, IMAGE)?;
+            state.host_objects.insert(image.id());
             let pixels = buffer.packed(vm.int_array_mut(buffer.array)?)?;
             let source = AwtImageSource::Argb {
                 size: buffer.size,
@@ -368,6 +413,12 @@ fn load_component_methods(jvm: &mut JVM, state: &Binding) {
     ] {
         bind_void(jvm, state, COMPONENT, method, move |state, _, args| {
             if let Some(listener) = AwtObject::optional(args[1]) {
+                state.host_objects.insert(args[0]);
+                state
+                    .references
+                    .entry(args[0])
+                    .or_default()
+                    .push(listener.id());
                 state.host.event(AwtEvent::AddListener {
                     component: AwtObject(args[0]),
                     kind,
@@ -529,8 +580,14 @@ fn load_font(jvm: &mut JVM) {
 
 impl JVM {
     /// Allocate a Graphics object for a surface managed by the host.
+    /// Release its host root when the surface is no longer needed.
     pub fn new_awt_graphics(&mut self) -> Result<AwtObject> {
-        new_object(self, GRAPHICS)
+        let graphics = new_object(self, GRAPHICS)?;
+        self.retain_reference(graphics.id())?;
+        if let Some(state) = &self.awt {
+            state.borrow_mut().host_objects.insert(graphics.id());
+        }
+        Ok(graphics)
     }
 }
 
@@ -570,7 +627,10 @@ fn load_color(jvm: &mut JVM) {
             let color = new_object(vm, COLOR)?;
             vm.instance_field_slots(color.0, &constant_color)?[0] = rgb;
             let fields = &mut vm.class_rt.get_mut(COLOR).unwrap().static_fields;
-            *fields.get_mut(&format!("{name}{descriptor}")).unwrap() = [color.0, 0];
+            fields
+                .get_mut(&format!("{name}{descriptor}"))
+                .unwrap()
+                .values = [color.0, 0];
         }
         Ok(())
     });
@@ -609,6 +669,8 @@ fn load_media_tracker(jvm: &mut JVM, state: &Binding) {
         MEDIA_TRACKER,
         &format!("addImage{add_image}"),
         |state, _, args| {
+            state.host_objects.insert(args[0]);
+            state.references.entry(args[0]).or_default().push(args[1]);
             state.host.event(AwtEvent::TrackImage {
                 tracker: AwtObject(args[0]),
                 image: AwtObject::optional(args[1]),
@@ -622,6 +684,7 @@ fn load_media_tracker(jvm: &mut JVM, state: &Binding) {
         MEDIA_TRACKER,
         "waitForID(I)V",
         |state, _, args| {
+            state.host_objects.insert(args[0]);
             state.host.event(AwtEvent::WaitForImages {
                 tracker: AwtObject(args[0]),
                 id: args[1] as i32,

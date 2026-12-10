@@ -105,9 +105,15 @@ impl Vm {
                 self.jvm.set_applet_parameter(&name, &value);
             }
             let (applet, constructor) = self.jvm.construct("MasaoConstruction", "()V", &[])?;
-            self.run_callback(constructor, now)
-                .context("MasaoConstruction.<init>")?;
-            self.call_applet(applet, "init()V", &[], now)?;
+            self.jvm.retain_reference(applet)?;
+            let initialized = self
+                .run_callback(constructor, now)
+                .context("MasaoConstruction.<init>")
+                .and_then(|()| self.call_applet(applet, "init()V", &[], now));
+            if let Err(error) = initialized {
+                self.jvm.release_reference(applet);
+                return Err(error);
+            }
             self.applet = Some(applet);
             Ok(())
         })()
@@ -127,7 +133,9 @@ impl Vm {
     #[wasm_bindgen(js_name = destroyApplet)]
     pub fn destroy_applet(&mut self, now_ms: f64) -> Result<(), JsError> {
         self.applet_callback("destroy()V", &[], now_ms)?;
-        self.applet = None;
+        if let Some(applet) = self.applet.take() {
+            self.jvm.release_reference(applet);
+        }
         Ok(())
     }
 
@@ -138,6 +146,12 @@ impl Vm {
             .new_awt_graphics()
             .map(|graphics| graphics.id())
             .map_err(js_error)
+    }
+
+    /// Release the host's Graphics handle allocated by createGraphics.
+    #[wasm_bindgen(js_name = releaseGraphics)]
+    pub fn release_graphics(&mut self, graphics: u32) {
+        self.jvm.release_reference(graphics);
     }
 
     /// Paint into the host's Graphics object after a repaint request.

@@ -28,8 +28,8 @@ function createCanvas(width, height) {
 export function createAwtHost(display, decodedImages, requestRepaint) {
   const images = new Map();
   const graphics = new Map();
-  const keyListeners = [];
-  const mouseListeners = [];
+  let keyListeners = [];
+  let mouseListeners = [];
   const readback = createCanvas(0, 0);
   const readbackContext = readback.getContext("2d", { willReadFrequently: true });
 
@@ -73,6 +73,15 @@ export function createAwtHost(display, decodedImages, requestRepaint) {
     },
     getGraphics(id, image) {
       setGraphics(id, images.get(image));
+    },
+    releaseObjects(ids) {
+      const released = new Set(ids);
+      for (const id of released) {
+        images.delete(id);
+        graphics.delete(id);
+      }
+      keyListeners = keyListeners.filter(({ component }) => !released.has(component));
+      mouseListeners = mouseListeners.filter(({ component }) => !released.has(component));
     },
     drawImage(id, image, x, y) {
       const source = images.get(image);
@@ -133,11 +142,11 @@ export function createAwtHost(display, decodedImages, requestRepaint) {
       context.fillStyle = color;
       context.fillText(text, x, y);
     },
-    addKeyListener(_component, listener) {
-      keyListeners.push(listener);
+    addKeyListener(component, listener) {
+      keyListeners.push({ component, listener });
     },
-    addMouseListener(_component, listener) {
-      mouseListeners.push(listener);
+    addMouseListener(component, listener) {
+      mouseListeners.push({ component, listener });
     },
     // loadImage only registers images that have already been decoded.
     trackImage() {},
@@ -166,8 +175,8 @@ export function createAwtHost(display, decodedImages, requestRepaint) {
 
   return {
     callbacks,
-    keyListeners,
-    mouseListeners,
+    get keyListeners() { return keyListeners.map(({ listener }) => listener); },
+    get mouseListeners() { return mouseListeners.map(({ listener }) => listener); },
     setScreenGraphics: (id) => setGraphics(id, display),
   };
 }

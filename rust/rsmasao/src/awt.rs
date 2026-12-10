@@ -15,6 +15,8 @@ export interface AwtCallbacks {
     /** A copy of the image pixels, packed as 0xAARRGGBB. */
     createArgbImage(image: number, width: number, height: number, pixels: Uint32Array): void;
     getGraphics(graphics: number, image: number): void;
+    /** Release resources keyed by these IDs before the VM reuses them. */
+    releaseObjects?(objects: Uint32Array): void;
     drawImage(graphics: number, image: number | undefined, x: number, y: number): boolean;
     setColor(graphics: number, r: number, g: number, b: number): void;
     fillRect(graphics: number, x: number, y: number, width: number, height: number): void;
@@ -45,6 +47,10 @@ extern "C" {
     fn show_document_callback(this: &AwtCallbacks) -> JsValue;
     #[wasm_bindgen(method, structural, catch, js_name = showDocument)]
     fn show_document(this: &AwtCallbacks, url: Option<String>) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, getter, structural, js_name = releaseObjects)]
+    fn release_objects_callback(this: &AwtCallbacks) -> JsValue;
+    #[wasm_bindgen(method, structural, catch, js_name = releaseObjects)]
+    fn release_objects(this: &AwtCallbacks, objects: Vec<u32>) -> Result<(), JsValue>;
     #[wasm_bindgen(method, structural, catch, js_name = loadImage)]
     fn load_image(
         this: &AwtCallbacks,
@@ -147,6 +153,15 @@ extern "C" {
 pub(super) struct BrowserAwt(pub AwtCallbacks);
 
 impl AwtHost for BrowserAwt {
+    #[cfg(target_arch = "wasm32")]
+    fn release_objects(&mut self, objects: &[u32]) {
+        if self.0.release_objects_callback().is_function()
+            && let Err(error) = self.0.release_objects(objects.to_vec())
+        {
+            log::warn!("AWT resource cleanup failed: {}", callback_error(error));
+        }
+    }
+
     fn component_size(&mut self, component: AwtObject) -> Result<AwtSize> {
         Ok(AwtSize {
             width: self.0.width(component.id()).map_err(callback_error)?,

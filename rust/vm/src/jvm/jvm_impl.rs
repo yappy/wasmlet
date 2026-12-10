@@ -26,6 +26,11 @@ impl JVM {
             class_rt: Default::default(),
             strings: Default::default(),
             heap: Vec::new(),
+            free_objects: Vec::new(),
+            allocated_since_gc: 0,
+            host_roots: HashMap::new(),
+            in_tick: false,
+            awt: None,
             native_methods: HashMap::new(),
             applet_parameters: HashMap::new(),
             next_thread_id: 0,
@@ -106,7 +111,13 @@ impl JVM {
                 Some(JValue::Double(value)) => wide_slots(value.to_bits()),
                 Some(JValue::String(text)) => [self.intern_string(Rc::clone(text))?, 0],
             };
-            fields.insert(field.name_desc.clone(), slots);
+            fields.insert(
+                field.name_desc.clone(),
+                FieldSlots {
+                    values: slots,
+                    is_reference: field.jtype.is_reference(),
+                },
+            );
         }
         self.class_rt
             .get_mut(class.this_class.as_str())
@@ -158,10 +169,18 @@ impl JVM {
     }
 
     fn allocate(&mut self, object: HeapObject) -> anyhow::Result<u32> {
-        let reference = u32::try_from(self.heap.len())?
-            .checked_add(1)
-            .context("heap reference overflow")?;
-        self.heap.push(object);
+        let allocation = object.allocation_size();
+        let reference = if let Some(reference) = self.free_objects.pop() {
+            self.heap[(reference - 1) as usize] = Some(object);
+            reference
+        } else {
+            let reference = u32::try_from(self.heap.len())?
+                .checked_add(1)
+                .context("heap reference overflow")?;
+            self.heap.push(Some(object));
+            reference
+        };
+        self.allocated_since_gc = self.allocated_since_gc.saturating_add(allocation);
         Ok(reference)
     }
 
@@ -170,15 +189,16 @@ impl JVM {
         Ok(index as usize)
     }
 
-    fn object(&self, reference: u32) -> anyhow::Result<&HeapObject> {
+    pub(super) fn object(&self, reference: u32) -> anyhow::Result<&HeapObject> {
         self.heap
             .get(Self::object_index(reference)?)
+            .and_then(Option::as_ref)
             .context("invalid heap reference")
     }
 
     pub(super) fn int_array_mut(&mut self, reference: u32) -> anyhow::Result<&mut [u32]> {
         let index = Self::object_index(reference)?;
-        match self.heap.get_mut(index) {
+        match self.heap.get_mut(index).and_then(Option::as_mut) {
             Some(HeapObject::PrimitiveArray(element, slots))
                 if element.ctype == JComponentType::Int =>
             {
@@ -280,7 +300,10 @@ impl JVM {
                             Rc::clone(&declaring_class.this_class),
                             field.name_desc.clone(),
                         ),
-                        [0; 2],
+                        FieldSlots {
+                            values: [0; 2],
+                            is_reference: field.jtype.is_reference(),
+                        },
                     );
                 }
             }
@@ -366,6 +389,7 @@ impl JVM {
         let object = self
             .heap
             .get_mut(Self::object_index(reference)?)
+            .and_then(Option::as_mut)
             .context("invalid heap reference")?;
         let HeapObject::Instance(instance) = object else {
             anyhow::bail!("reference is not a class instance");
@@ -373,9 +397,11 @@ impl JVM {
         instance
             .fields
             .get_mut(key)
+            .map(|field| &mut field.values)
             .context("field is not in receiver")
     }
 
+    /// Intern a string. Retain the result if the host keeps it across ticks.
     pub fn intern_string(&mut self, text: Rc<String>) -> anyhow::Result<u32> {
         if let Some(reference) = self.strings.get(&text) {
             return Ok(*reference);
@@ -401,6 +427,7 @@ impl JVM {
             .insert(name.into(), Rc::new(value.into()));
     }
 
+    /// Build a Java argument array. Retain it if the host keeps it across ticks.
     pub fn string_array(&mut self, args: &[String]) -> anyhow::Result<u32> {
         let elements = args
             .iter()
@@ -459,6 +486,7 @@ impl JVM {
         let object = self
             .heap
             .get_mut(object_index)
+            .and_then(Option::as_mut)
             .context("invalid heap reference")?;
         let (elements, store) = match (object, component) {
             (HeapObject::ReferenceArray(elements), None) => (elements, store),
@@ -525,7 +553,8 @@ impl JVM {
     }
 
     /// Queue class initialization and a constructor. Use the reference once
-    /// the corresponding thread finishes successfully.
+    /// the corresponding thread finishes successfully. Retain the reference
+    /// before ticking if the host needs it after the constructor completes.
     pub fn construct(
         &mut self,
         class: &str,
@@ -670,16 +699,32 @@ impl JVM {
             locals.len() <= code.max_locals as usize,
             "arguments exceed max_locals"
         );
-        let frame = th.new_frame(cls, method)?;
+        let frame = th.new_frame(cls, Rc::clone(&method))?;
         let base = frame.range.start as usize;
-        th.stack[base..base + locals.len()].copy_from_slice(locals);
+        for (destination, (&bits, is_reference)) in th.stack[base..]
+            .iter_mut()
+            .zip(locals.iter().zip(method.argument_references()))
+        {
+            *destination = Slot::typed(bits, is_reference);
+        }
         Ok(None)
     }
 
     /// Run one Java thread for at most `budget` bytecode instructions.
     /// The host supplies a monotonic clock and arranges any timer or next task.
     /// After a `Finished` event, call again to advance the other threads.
-    pub fn tick(&mut self, mut now: impl FnMut() -> Duration, mut budget: usize) -> RunStatus {
+    /// Retain a returned object if the host needs it across subsequent ticks.
+    pub fn tick(&mut self, now: impl FnMut() -> Duration, budget: usize) -> RunStatus {
+        let was_in_tick = std::mem::replace(&mut self.in_tick, true);
+        if !was_in_tick {
+            self.collect_if_needed();
+        }
+        let status = self.run_tick(now, budget);
+        self.in_tick = was_in_tick;
+        status
+    }
+
+    fn run_tick(&mut self, mut now: impl FnMut() -> Duration, mut budget: usize) -> RunStatus {
         let current_time = now();
         self.ready_threads.extend(
             self.sleeping_threads
@@ -790,10 +835,11 @@ impl JVM {
         method: Rc<MethodInfo>,
         args: &[u32],
     ) -> anyhow::Result<ThreadStep> {
+        let is_reference = method.returns_reference();
         match self.invoke_method(th, class, method, args)? {
             Some(NativeOutcome::Sleep(duration)) => Ok(ThreadStep::Sleep(duration)),
             Some(NativeOutcome::Return(value)) => {
-                th.accept_return(value)?;
+                th.accept_return(value, is_reference)?;
                 Ok(ThreadStep::Continue)
             }
             None => Ok(ThreadStep::Continue),
@@ -809,9 +855,10 @@ impl JVM {
         let result = self.run_internal(th.id, &mut th.stack, frame, budget)?;
         match result {
             ExecOpResult::Return(value) => {
+                let is_reference = frame.method.returns_reference();
                 th.discard_frame();
                 if !th.at_initializer_boundary() {
-                    th.accept_return(value)?;
+                    th.accept_return(value, is_reference)?;
                 }
             }
             ExecOpResult::Initialize(class) => {
@@ -893,7 +940,7 @@ impl JVM {
                 );
                 frame.pc = u32::from(entry.handler_pc);
                 frame.sp = u32::from(max_locals);
-                frame.push(&mut th.stack, exception.reference)?;
+                frame.push_slot(&mut th.stack, Slot::Reference(exception.reference))?;
                 return Ok(true);
             }
             th.discard_frame();
@@ -904,7 +951,7 @@ impl JVM {
     fn run_internal(
         &mut self,
         thread: ThreadId,
-        stack: &mut [u32],
+        stack: &mut [Slot],
         frame: &mut JStackFrame,
         budget: &mut usize,
     ) -> anyhow::Result<ExecOpResult> {
@@ -1029,7 +1076,7 @@ enum ExecOpResult {
 impl JVM {
     fn load_literal(
         &mut self,
-        stack: &mut [u32],
+        stack: &mut [Slot],
         frame: &mut JStackFrame,
         index: u16,
     ) -> anyhow::Result<()> {
@@ -1038,18 +1085,18 @@ impl JVM {
             "operand stack overflow"
         );
         let slot = match frame.class.constant_pool.get(index)? {
-            ConstInfo::Integer { bytes } => *bytes as u32,
-            ConstInfo::Float { bytes } => bytes.to_bits(),
-            ConstInfo::String { string } => self.intern_string(Rc::clone(string))?,
+            ConstInfo::Integer { bytes } => Slot::Primitive(*bytes as u32),
+            ConstInfo::Float { bytes } => Slot::Primitive(bytes.to_bits()),
+            ConstInfo::String { string } => Slot::Reference(self.intern_string(Rc::clone(string))?),
             value => anyhow::bail!("unsupported ldc constant: {value:?}"),
         };
-        frame.push(stack, slot)
+        frame.push_slot(stack, slot)
     }
 
     fn exec_invoke(
         &mut self,
         thread: ThreadId,
-        stack: &[u32],
+        stack: &[Slot],
         frame: &mut JStackFrame,
         op: op::Op,
         index: u16,
@@ -1142,7 +1189,7 @@ impl JVM {
     fn exec_op(
         &mut self,
         thread: ThreadId,
-        stack: &mut [u32],
+        stack: &mut [Slot],
         frame: &mut JStackFrame,
         op: op::Op,
     ) -> anyhow::Result<ExecOpResult> {
@@ -1186,9 +1233,7 @@ impl JVM {
                     .get_mut(&key.1)
                     .context("static field has no storage")?;
                 if matches!(op, Op::GetStatic { .. }) {
-                    for value in &slots[..field.jtype.slot_count()] {
-                        frame.push(stack, *value)?;
-                    }
+                    frame.push_field(stack, &field.jtype, &slots.values)?;
                 } else {
                     if field.access_flags & acc_field::FINAL != 0 {
                         anyhow::ensure!(
@@ -1196,12 +1241,15 @@ impl JVM {
                             "final static field can only be written in its class initializer"
                         );
                     }
-                    *slots = frame.pop_field(stack, &field.jtype)?;
+                    slots.values = frame.pop_field(stack, &field.jtype)?;
                 }
                 ExecOpResult::Continue
             }
-            Op::AconstNull
-            | Op::IconstM1
+            Op::AconstNull => {
+                frame.push_slot(stack, Slot::Reference(0))?;
+                ExecOpResult::Continue
+            }
+            Op::IconstM1
             | Op::Iconst0
             | Op::Iconst1
             | Op::Iconst2
@@ -1230,25 +1278,25 @@ impl JVM {
             }
             Op::Dup => {
                 let value = frame.peek(stack)?;
-                frame.push(stack, value)?;
+                frame.push_slot(stack, value)?;
                 ExecOpResult::Continue
             }
             Op::Dup2 => {
-                let top = frame.pop(stack)?;
-                let second = frame.pop(stack)?;
+                let top = frame.pop_slot(stack)?;
+                let second = frame.pop_slot(stack)?;
                 // A single category 2 value and a pair of category 1 values both use two slots.
                 for slot in [second, top, second, top] {
-                    frame.push(stack, slot)?;
+                    frame.push_slot(stack, slot)?;
                 }
                 ExecOpResult::Continue
             }
             Op::Dup2X1 => {
-                let top = frame.pop(stack)?;
-                let second = frame.pop(stack)?;
-                let third = frame.pop(stack)?;
+                let top = frame.pop_slot(stack)?;
+                let second = frame.pop_slot(stack)?;
+                let third = frame.pop_slot(stack)?;
                 // The duplicated value or pair occupies two slots in both forms.
                 for slot in [second, top, third, second, top] {
-                    frame.push(stack, slot)?;
+                    frame.push_slot(stack, slot)?;
                 }
                 ExecOpResult::Continue
             }
@@ -1357,7 +1405,7 @@ impl JVM {
                     _ => 0,
                 };
                 let slot = frame.local(index)?;
-                frame.push(stack, stack[slot])?;
+                frame.push_slot(stack, stack[slot])?;
                 ExecOpResult::Continue
             }
             Op::Istore0
@@ -1378,12 +1426,13 @@ impl JVM {
                     _ => 0,
                 };
                 let slot = frame.local(index)?;
-                stack[slot] = frame.pop(stack)?;
+                stack[slot] = frame.pop_slot(stack)?;
                 ExecOpResult::Continue
             }
             Op::Iinc { index, constant } => {
                 let slot = frame.local(index as u32)?;
-                stack[slot] = (stack[slot] as i32).wrapping_add(constant as i32) as u32;
+                let value = (stack[slot].bits() as i32).wrapping_add(constant as i32);
+                stack[slot] = Slot::Primitive(value as u32);
                 ExecOpResult::Continue
             }
             Op::Dload { .. } | Op::Dload0 | Op::Dload1 | Op::Dload2 | Op::Dload3 => {
@@ -1395,7 +1444,7 @@ impl JVM {
                     _ => 0,
                 };
                 let high = frame.local(index + 1)?;
-                let slots = [stack[high - 1], stack[high]];
+                let slots = [stack[high - 1].bits(), stack[high].bits()];
                 for slot in slots {
                     frame.push(stack, slot)?;
                 }
@@ -1412,8 +1461,8 @@ impl JVM {
                 let high = frame.local(index + 1)?;
                 let upper = frame.pop(stack)?;
                 let lower = frame.pop(stack)?;
-                stack[high - 1] = lower;
-                stack[high] = upper;
+                stack[high - 1] = Slot::Primitive(lower);
+                stack[high] = Slot::Primitive(upper);
                 ExecOpResult::Continue
             }
             Op::Arraylength => {
@@ -1437,8 +1486,9 @@ impl JVM {
                     Op::Saload => Some(JComponentType::Short),
                     _ => None,
                 };
+                let is_reference = component.is_none();
                 let value = self.access_array_slot(reference, index, component, None)?;
-                frame.push(stack, value)?;
+                frame.push_slot(stack, Slot::typed(value, is_reference))?;
                 ExecOpResult::Continue
             }
             Op::Aastore | Op::Iastore | Op::Bastore | Op::Sastore => {
@@ -1459,7 +1509,7 @@ impl JVM {
                 let length = self.array_length(frame.pop(stack)?)?;
                 let reference =
                     self.allocate(HeapObject::ReferenceArray(Self::zeroed_slots(length)?))?;
-                frame.push(stack, reference)?;
+                frame.push_slot(stack, Slot::Reference(reference))?;
                 ExecOpResult::Continue
             }
             Op::Newarray { atype } => {
@@ -1476,7 +1526,7 @@ impl JVM {
                 };
                 let length = self.array_length(frame.pop(stack)?)?;
                 let reference = self.new_primitive_array(JType::scalar_of(component), length)?;
-                frame.push(stack, reference)?;
+                frame.push_slot(stack, Slot::Reference(reference))?;
                 ExecOpResult::Continue
             }
             Op::Multianewarray { index, dimensions } => {
@@ -1491,7 +1541,7 @@ impl JVM {
                     *length = self.array_length(frame.pop(stack)?)?;
                 }
                 let reference = self.new_multi_array(&array_type, &lengths)?;
-                frame.push(stack, reference)?;
+                frame.push_slot(stack, Slot::Reference(reference))?;
                 ExecOpResult::Continue
             }
             Op::New { index } => {
@@ -1500,7 +1550,7 @@ impl JVM {
                     return Ok(ExecOpResult::Initialize(class));
                 }
                 let reference = self.new_instance(class)?;
-                frame.push(stack, reference)?;
+                frame.push_slot(stack, Slot::Reference(reference))?;
                 ExecOpResult::Continue
             }
             Op::GetField { index } => {
@@ -1511,9 +1561,7 @@ impl JVM {
                 );
                 let reference = self.nonnull(frame.pop(stack)?)?;
                 let slots = *self.instance_field_slots(reference, &key)?;
-                for value in &slots[..field.jtype.slot_count()] {
-                    frame.push(stack, *value)?;
-                }
+                frame.push_field(stack, &field.jtype, &slots)?;
                 ExecOpResult::Continue
             }
             Op::PutField { index } => {
@@ -1572,7 +1620,19 @@ impl JStackFrame {
         }
     }
 
-    fn pop_field(&mut self, stack: &[u32], field_type: &JType) -> anyhow::Result<[u32; 2]> {
+    fn push_field(
+        &mut self,
+        stack: &mut [Slot],
+        field_type: &JType,
+        values: &[u32; 2],
+    ) -> anyhow::Result<()> {
+        for &value in &values[..field_type.slot_count()] {
+            self.push_slot(stack, Slot::typed(value, field_type.is_reference()))?;
+        }
+        Ok(())
+    }
+
+    fn pop_field(&mut self, stack: &[Slot], field_type: &JType) -> anyhow::Result<[u32; 2]> {
         let mut slots = [0; 2];
         for slot in slots[..field_type.slot_count()].iter_mut().rev() {
             *slot = self.pop(stack)?;
@@ -1581,7 +1641,7 @@ impl JStackFrame {
         Ok(slots)
     }
 
-    fn return_value(&mut self, stack: &[u32], width: usize) -> anyhow::Result<JavaReturn> {
+    fn return_value(&mut self, stack: &[Slot], width: usize) -> anyhow::Result<JavaReturn> {
         anyhow::ensure!(
             self.method.return_slots() == width,
             "return opcode width does not match method"
@@ -1609,7 +1669,11 @@ impl JStackFrame {
         Ok((self.range.start + index) as usize)
     }
 
-    fn push(&mut self, stack: &mut [u32], value: u32) -> anyhow::Result<()> {
+    fn push(&mut self, stack: &mut [Slot], value: u32) -> anyhow::Result<()> {
+        self.push_slot(stack, Slot::Primitive(value))
+    }
+
+    fn push_slot(&mut self, stack: &mut [Slot], value: Slot) -> anyhow::Result<()> {
         let top = self.range.start + self.sp;
         anyhow::ensure!(top < self.range.end, "operand stack overflow");
         stack[top as usize] = value;
@@ -1617,26 +1681,30 @@ impl JStackFrame {
         Ok(())
     }
 
-    fn pop(&mut self, stack: &[u32]) -> anyhow::Result<u32> {
+    fn pop(&mut self, stack: &[Slot]) -> anyhow::Result<u32> {
+        Ok(self.pop_slot(stack)?.bits())
+    }
+
+    fn pop_slot(&mut self, stack: &[Slot]) -> anyhow::Result<Slot> {
         let value = self.peek(stack)?;
         self.sp -= 1;
         Ok(value)
     }
 
-    fn push_wide(&mut self, stack: &mut [u32], bits: u64) -> anyhow::Result<()> {
+    fn push_wide(&mut self, stack: &mut [Slot], bits: u64) -> anyhow::Result<()> {
         for slot in wide_slots(bits) {
             self.push(stack, slot)?;
         }
         Ok(())
     }
 
-    fn pop_wide(&mut self, stack: &[u32]) -> anyhow::Result<u64> {
+    fn pop_wide(&mut self, stack: &[Slot]) -> anyhow::Result<u64> {
         let high = self.pop(stack)?;
         let low = self.pop(stack)?;
         Ok((u64::from(high) << 32) | u64::from(low))
     }
 
-    fn peek(&self, stack: &[u32]) -> anyhow::Result<u32> {
+    fn peek(&self, stack: &[Slot]) -> anyhow::Result<Slot> {
         let MethodBody::Java(code) = &self.method.method_body else {
             anyhow::bail!("no Java code");
         };
@@ -1668,6 +1736,7 @@ impl JThreadContext {
             frames: Vec::new(),
             entry: None,
             entry_result: JavaReturn::Void,
+            entry_result_is_reference: false,
             initializers: Vec::new(),
             deferred_threads: None,
         }
@@ -1679,13 +1748,14 @@ impl JThreadContext {
             .is_some_and(|initializer| initializer.depth == self.frames.len())
     }
 
-    fn accept_return(&mut self, value: JavaReturn) -> anyhow::Result<()> {
+    fn accept_return(&mut self, value: JavaReturn, is_reference: bool) -> anyhow::Result<()> {
         if let Some(caller) = self.frames.last_mut() {
             for &slot in value.slots() {
-                caller.push(&mut self.stack, slot)?;
+                caller.push_slot(&mut self.stack, Slot::typed(slot, is_reference))?;
             }
         } else {
             self.entry_result = value;
+            self.entry_result_is_reference = is_reference;
         }
         Ok(())
     }
@@ -1717,7 +1787,8 @@ impl JThreadContext {
         );
         let top = base + size;
 
-        self.stack.resize(self.stack.len() + stack_consume, 0);
+        self.stack
+            .resize(self.stack.len() + stack_consume, Slot::Primitive(0));
         self.frames.push(JStackFrame {
             range: std::ops::Range {
                 start: base,
@@ -1956,6 +2027,7 @@ mod tests {
             vm.load_class(bytes).unwrap();
         }
         let (applet, constructor) = vm.construct("MasaoConstruction", "()V", &[]).unwrap();
+        vm.retain_reference(applet).unwrap();
         assert_eq!(run_entry(&mut vm, constructor).unwrap(), JavaReturn::Void);
         for signature in ["init()V", "start()V"] {
             let callback = vm.invoke_instance(applet, signature, &[], true).unwrap();
@@ -2322,9 +2394,13 @@ mod tests {
         }
         let base = frame.range.start as usize;
         assert_eq!(frame.sp, 3);
-        assert!(thread.stack[..base + 1].iter().all(|slot| *slot == 0));
-        assert_eq!(thread.stack[base + 1] as i32, -123);
-        assert_eq!(thread.stack[base + 2], (-0.0f32).to_bits());
+        assert!(
+            thread.stack[..base + 1]
+                .iter()
+                .all(|slot| *slot == Slot::Primitive(0))
+        );
+        assert_eq!(thread.stack[base + 1].bits() as i32, -123);
+        assert_eq!(thread.stack[base + 2], Slot::Primitive((-0.0f32).to_bits()));
         assert!(
             vm.exec_op(
                 thread.id,
@@ -2358,7 +2434,11 @@ mod tests {
                 op::Op::Ldc { index: 1 },
             )
             .unwrap();
-            let reference = thread.stack[(frame.range.start + frame.sp - 1) as usize];
+            let Slot::Reference(reference) =
+                thread.stack[(frame.range.start + frame.sp - 1) as usize]
+            else {
+                panic!("ldc string must produce a reference");
+            };
             assert_ne!(reference, 0);
             assert_eq!(vm.strings.get(&text.to_string()), Some(&reference));
             references.push(reference);
@@ -2382,7 +2462,7 @@ mod tests {
                 .is_err()
             );
             assert_eq!(frame.sp, 1);
-            assert!(thread.stack.iter().all(|slot| *slot == 0));
+            assert!(thread.stack.iter().all(|slot| *slot == Slot::Primitive(0)));
         }
     }
 }

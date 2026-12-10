@@ -83,7 +83,7 @@ try {
 
   function tick() {
     try {
-      const { vm, graphics, mouseEvents, mouseListeners } = applet;
+      const { vm, host, graphics, mouseEvents } = applet;
       const now = performance.now();
       const delay = vm.tick(now);
       if (applet.repaintRequested) {
@@ -93,7 +93,7 @@ try {
         // between mouse transitions, even when both arrive in the same frame.
         const mouseEvent = mouseEvents.shift();
         if (mouseEvent !== undefined) {
-          for (const listener of mouseListeners) {
+          for (const listener of host.mouseListeners) {
             vm.dispatchMouseEvent(listener, ...mouseEvent, now);
           }
         }
@@ -109,12 +109,14 @@ try {
   function startApplet() {
     const vm = new Vm();
     const input = new AbortController();
-    const running = { vm, input, graphics: undefined, mouseEvents: [], repaintRequested: false };
+    const running = {
+      vm, input, host: undefined, graphics: undefined, mouseEvents: [], repaintRequested: false,
+    };
     try {
       const host = createAwtHost(display, images, () => {
         running.repaintRequested = true;
       });
-      running.mouseListeners = host.mouseListeners;
+      running.host = host;
       vm.setAwtHost(logAwt(host.callbacks));
       vm.loadMasaoClasses();
       running.graphics = vm.createGraphics();

@@ -77,12 +77,14 @@ fn run_masao(jvm: &mut JVM, game: usize) -> anyhow::Result<()> {
     let clock = Instant::now();
     log::info!("Invoke MasaoConstruction.<init>()");
     let (applet, constructor) = jvm.construct("MasaoConstruction", "()V", &[])?;
+    jvm.retain_reference(applet)?;
     run_until(jvm, clock, Some(constructor), None)?;
     for signature in ["init()V", "start()V"] {
         log::info!("Invoke MasaoConstruction.{signature}");
         let callback = jvm.invoke_instance(applet, signature, &[], true)?;
         run_until(jvm, clock, Some(callback), None)?;
     }
+    jvm.release_reference(applet);
     run_until(jvm, clock, None, Some(clock.elapsed() + MASAO_RUN_DURATION))
 }
 
@@ -214,6 +216,7 @@ mod tests {
         }
         let clock = Instant::now();
         let (applet, constructor) = vm.construct("MasaoConstruction", "()V", &[])?;
+        vm.retain_reference(applet)?;
         run_until(&mut vm, clock, Some(constructor), None)?;
         for signature in ["init()V", "start()V"] {
             let callback = vm.invoke_instance(applet, signature, &[], true)?;
