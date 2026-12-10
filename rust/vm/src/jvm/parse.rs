@@ -504,8 +504,6 @@ fn parse_fields<'a>(
         let jtype = desc::parse_field_desc(&descriptor)?;
         fields.push(FieldInfo {
             access_flags,
-            name,
-            descriptor,
             name_desc,
             constant_value,
             jtype,
@@ -553,7 +551,6 @@ fn parse_methods<'a>(
         methods.push(MethodInfo {
             access_flags,
             name,
-            descriptor,
             name_desc,
             method_body,
             ret_type,

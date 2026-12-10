@@ -384,8 +384,6 @@ enum ConstInfo {
 #[derive(Debug)]
 pub struct FieldInfo {
     access_flags: u16,
-    name: Rc<String>,
-    descriptor: Rc<String>,
     name_desc: String,
     // attributes
     constant_value: Option<JValue>,
@@ -394,32 +392,10 @@ pub struct FieldInfo {
     jtype: JType,
 }
 
-type NativeFunc = Box<dyn FnMut(/* TODO */)>;
-
-enum MethodCode {
-    /// No code attribute
-    None,
-    /// JVM instructions
-    JOp(Code),
-    /// Native function call
-    Native(NativeFunc),
-}
-
-impl std::fmt::Debug for MethodCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
-        match self {
-            Self::None => f.write_str("None"),
-            Self::JOp(code) => f.debug_tuple("JOp").field(code).finish(),
-            Self::Native(_) => f.write_str("Native"),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct MethodInfo {
     access_flags: u16,
     name: Rc<String>,
-    descriptor: Rc<String>,
     name_desc: String,
     // attributes
     pub method_body: MethodBody,

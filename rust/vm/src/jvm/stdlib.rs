@@ -366,7 +366,6 @@ fn method_declaration(access_flags: u16, name: &str, descriptor: &str) -> Rc<Met
     Rc::new(MethodInfo {
         access_flags,
         name: Rc::new(name.into()),
-        descriptor: Rc::new(descriptor.into()),
         name_desc: format!("{name}{descriptor}"),
         method_body: MethodBody::None,
         ret_type,
@@ -377,8 +376,6 @@ fn method_declaration(access_flags: u16, name: &str, descriptor: &str) -> Rc<Met
 fn field(access_flags: u16, name: &str, descriptor: &str) -> Rc<FieldInfo> {
     Rc::new(FieldInfo {
         access_flags,
-        name: Rc::new(name.into()),
-        descriptor: Rc::new(descriptor.into()),
         name_desc: format!("{name}{descriptor}"),
         constant_value: None,
         jtype: desc::parse_field_desc(descriptor).expect("invalid native field descriptor"),

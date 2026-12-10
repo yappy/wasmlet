@@ -41,7 +41,6 @@ fn java_method(
     Rc::new(MethodInfo {
         access_flags: flags,
         name: Rc::new(name.into()),
-        descriptor: Rc::new(descriptor.into()),
         name_desc: format!("{name}{descriptor}"),
         method_body: MethodBody::Java(Code {
             max_stack,
@@ -57,8 +56,6 @@ fn java_method(
 fn static_int(name: &str) -> Rc<FieldInfo> {
     Rc::new(FieldInfo {
         access_flags: acc_field::STATIC,
-        name: Rc::new(name.into()),
-        descriptor: Rc::new("I".into()),
         name_desc: format!("{name}I"),
         constant_value: None,
         jtype: JType::scalar_of(JComponentType::Int),
@@ -106,16 +103,12 @@ fn gc_reclaims_cycles_and_reuses_ids_after_the_last_root_is_removed() -> anyhow:
     let mut vm = core_vm();
     let edge = Rc::new(FieldInfo {
         access_flags: 0,
-        name: Rc::new("edge".into()),
-        descriptor: Rc::new("[Ljava/lang/Object;".into()),
         name_desc: "edge[Ljava/lang/Object;".into(),
         constant_value: None,
         jtype: desc::parse_field_desc("[Ljava/lang/Object;")?,
     });
     let root = Rc::new(FieldInfo {
         access_flags: acc_field::STATIC,
-        name: Rc::new("root".into()),
-        descriptor: Rc::new("LNode;".into()),
         name_desc: "rootLNode;".into(),
         constant_value: None,
         jtype: desc::parse_field_desc("LNode;")?,

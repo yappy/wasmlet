@@ -2140,7 +2140,6 @@ mod tests {
             MethodInfo {
                 access_flags: acc_method::STATIC,
                 name: Rc::new("run".into()),
-                descriptor: Rc::new("()V".into()),
                 name_desc: "run()V".into(),
                 method_body: MethodBody::Java(Code {
                     max_stack: 3,
@@ -2154,7 +2153,6 @@ mod tests {
             MethodInfo {
                 access_flags: acc_method::STATIC | acc_method::NATIVE,
                 name: Rc::new("record".into()),
-                descriptor: Rc::new("(I)V".into()),
                 name_desc: "record(I)V".into(),
                 method_body: MethodBody::None,
                 ret_type: None,
@@ -2221,8 +2219,6 @@ mod tests {
         stdlib::load_core(&mut vm);
         let field = Rc::new(FieldInfo {
             access_flags: 0,
-            name: Rc::new("value".into()),
-            descriptor: Rc::new("I".into()),
             name_desc: "valueI".into(),
             constant_value: None,
             jtype: JType::scalar_of(JComponentType::Int),
@@ -2245,8 +2241,8 @@ mod tests {
         }
         let field_ref = |class: &str| ConstInfo::Fieldref {
             class: Rc::new(class.into()),
-            name: Rc::clone(&field.name),
-            descriptor: Rc::clone(&field.descriptor),
+            name: Rc::new("value".into()),
+            descriptor: Rc::new("I".into()),
         };
         let cp = ConstantPool {
             pool: vec![ConstInfo::None, field_ref("Child"), field_ref("Grandchild")],
@@ -2350,7 +2346,6 @@ mod tests {
         let method = Rc::new(MethodInfo {
             access_flags: acc_method::STATIC,
             name: Rc::new("test".into()),
-            descriptor: Rc::new("()V".into()),
             name_desc: "test()V".into(),
             method_body: MethodBody::Java(Code {
                 max_stack,
