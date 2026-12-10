@@ -22,6 +22,7 @@ pub fn load_core(jvm: &mut JVM) {
     load_thread(jvm);
     load_integer(jvm);
     load_math(jvm);
+    load_print_stream(jvm);
     load_string_buffer(jvm);
     load_random(jvm);
 
@@ -30,7 +31,18 @@ pub fn load_core(jvm: &mut JVM) {
         "out",
         "Ljava/io/PrintStream;",
     );
-    load_class(jvm, "java/lang/System", Some(OBJECT), [out], []);
+    load_class(
+        jvm,
+        "java/lang/System",
+        Some(OBJECT),
+        [out],
+        [native_method(acc_method::STATIC, "<clinit>", "()V")],
+    );
+    jvm.bind_native("java/lang/System", "<clinit>()V", |vm, _| {
+        let stream = vm.new_instance(vm.get_class("java/io/PrintStream")?)?;
+        vm.static_field_slots("java/lang/System", "outLjava/io/PrintStream;")?[0] = stream;
+        Ok(())
+    });
 }
 
 fn load_class(
@@ -153,6 +165,8 @@ fn load_math(jvm: &mut JVM) {
         [
             native_method(acc_method::STATIC, "abs", "(I)I"),
             native_method(acc_method::STATIC, "sqrt", "(D)D"),
+            native_method(acc_method::STATIC, "sin", "(D)D"),
+            native_method(acc_method::STATIC, "cos", "(D)D"),
         ],
     );
     jvm.bind_native_return(MATH, "abs(I)I", |_, args| {
@@ -162,6 +176,36 @@ fn load_math(jvm: &mut JVM) {
         let bits = u64::from(args[0]) | (u64::from(args[1]) << 32);
         let result = f64::from_bits(bits).sqrt().to_bits();
         Ok(JavaReturn::Two([result as u32, (result >> 32) as u32]))
+    });
+    for (method, operation) in [
+        ("sin(D)D", f64::sin as fn(f64) -> f64),
+        ("cos(D)D", f64::cos as fn(f64) -> f64),
+    ] {
+        jvm.bind_native_return(MATH, method, move |_, args| {
+            let bits = u64::from(args[0]) | (u64::from(args[1]) << 32);
+            let result = operation(f64::from_bits(bits)).to_bits();
+            Ok(JavaReturn::Two([result as u32, (result >> 32) as u32]))
+        });
+    }
+}
+
+fn load_print_stream(jvm: &mut JVM) {
+    const PRINT_STREAM: &str = "java/io/PrintStream";
+    load_class(
+        jvm,
+        PRINT_STREAM,
+        Some(OBJECT),
+        [],
+        [native_method(0, "println", "(Ljava/lang/String;)V")],
+    );
+    jvm.bind_native(PRINT_STREAM, "println(Ljava/lang/String;)V", |vm, args| {
+        let text = if args[1] == 0 {
+            "null"
+        } else {
+            vm.get_string(args[1])?
+        };
+        log::info!("{text}");
+        Ok(())
     });
 }
 

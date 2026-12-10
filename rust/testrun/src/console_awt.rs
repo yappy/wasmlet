@@ -67,6 +67,18 @@ impl AwtHost for ConsoleAwt {
                 rect.size.width,
                 rect.size.height,
             ),
+            AwtEvent::FillOval { rect, .. } => log::info!(
+                "[AWT] java/awt/Graphics.fillOval({}, {}, {}, {})",
+                rect.x,
+                rect.y,
+                rect.size.width,
+                rect.size.height,
+            ),
+            AwtEvent::Polygon { points, fill, .. } => log::info!(
+                "[AWT] java/awt/Graphics.{}Polygon({} points)",
+                if fill { "fill" } else { "draw" },
+                points.len() / 2,
+            ),
             AwtEvent::CopyArea { source, dx, dy, .. } => log::info!(
                 "[AWT] java/awt/Graphics.copyArea({}, {}, {}, {}, {dx}, {dy})",
                 source.x,

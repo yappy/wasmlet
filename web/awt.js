@@ -101,6 +101,37 @@ export function createAwtHost(display, decodedImages, requestRepaint) {
       context.fillStyle = color;
       context.fillRect(x, y, width, height);
     },
+    fillOval(id, x, y, width, height) {
+      if (width <= 0 || height <= 0) {
+        return;
+      }
+      const { context, color } = graphics.get(id);
+      context.fillStyle = color;
+      context.beginPath();
+      context.ellipse(x + width / 2, y + height / 2, width / 2, height / 2, 0, 0, 2 * Math.PI);
+      context.fill();
+    },
+    polygon(id, points, fill) {
+      const { context, color } = graphics.get(id);
+      if (points.length < 4) {
+        return;
+      }
+      context.beginPath();
+      context.moveTo(points[0], points[1]);
+      for (let index = 2; index + 1 < points.length; index += 2) {
+        context.lineTo(points[index], points[index + 1]);
+      }
+      if (fill) {
+        context.closePath();
+      }
+      context.strokeStyle = color;
+      context.fillStyle = color;
+      if (fill) {
+        context.fill();
+      } else {
+        context.stroke();
+      }
+    },
     copyArea(id, x, y, width, height, dx, dy) {
       const { context } = graphics.get(id);
       const { canvas } = context;

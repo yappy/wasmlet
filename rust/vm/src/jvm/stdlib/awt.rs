@@ -92,6 +92,15 @@ pub enum AwtEvent<'a> {
         graphics: AwtObject,
         rect: AwtRect,
     },
+    FillOval {
+        graphics: AwtObject,
+        rect: AwtRect,
+    },
+    Polygon {
+        graphics: AwtObject,
+        points: Vec<i32>,
+        fill: bool,
+    },
     CopyArea {
         graphics: AwtObject,
         source: AwtRect,
@@ -450,6 +459,9 @@ fn load_graphics(jvm: &mut JVM, state: &Binding) {
             native_method(0, "drawImage", draw_image),
             native_method(0, "setColor", "(Ljava/awt/Color;)V"),
             native_method(0, "fillRect", "(IIII)V"),
+            native_method(0, "fillOval", "(IIII)V"),
+            native_method(0, "drawPolygon", "([I[II)V"),
+            native_method(0, "fillPolygon", "([I[II)V"),
             native_method(0, "copyArea", "(IIIIII)V"),
             native_method(0, "setFont", "(Ljava/awt/Font;)V"),
             native_method(0, "drawString", "(Ljava/lang/String;II)V"),
@@ -493,6 +505,41 @@ fn load_graphics(jvm: &mut JVM, state: &Binding) {
             rect: rect(&args[1..]),
         })
     });
+    bind_void(jvm, state, GRAPHICS, "fillOval(IIII)V", |state, _, args| {
+        state.host.event(AwtEvent::FillOval {
+            graphics: AwtObject(args[0]),
+            rect: rect(&args[1..]),
+        })
+    });
+    for (method, fill) in [
+        ("drawPolygon([I[II)V", false),
+        ("fillPolygon([I[II)V", true),
+    ] {
+        bind_void(jvm, state, GRAPHICS, method, move |state, vm, args| {
+            if args[1] == 0 || args[2] == 0 {
+                return Err(vm.new_java_exception("java/lang/NullPointerException"));
+            }
+            let count = args[3] as i32;
+            if count < 0 {
+                return Err(vm.new_java_exception("java/lang/NegativeArraySizeException"));
+            }
+            let count = count as usize;
+            let xs = vm.int_array_values(args[1])?;
+            let ys = vm.int_array_values(args[2])?;
+            if xs.len() < count || ys.len() < count {
+                return Err(vm.new_java_exception("java/lang/ArrayIndexOutOfBoundsException"));
+            }
+            let mut points = Vec::with_capacity(count * 2);
+            for index in 0..count {
+                points.extend([xs[index], ys[index]]);
+            }
+            state.host.event(AwtEvent::Polygon {
+                graphics: AwtObject(args[0]),
+                points,
+                fill,
+            })
+        });
+    }
     bind_void(
         jvm,
         state,

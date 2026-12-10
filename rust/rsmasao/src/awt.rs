@@ -20,6 +20,8 @@ export interface AwtCallbacks {
     drawImage(graphics: number, image: number | undefined, x: number, y: number): boolean;
     setColor(graphics: number, r: number, g: number, b: number): void;
     fillRect(graphics: number, x: number, y: number, width: number, height: number): void;
+    fillOval(graphics: number, x: number, y: number, width: number, height: number): void;
+    polygon(graphics: number, points: Int32Array, fill: boolean): void;
     copyArea?(graphics: number, x: number, y: number, width: number, height: number, dx: number, dy: number): void;
     drawString?(graphics: number, text: string, x: number, y: number, fontName: string, style: number, size: number): void;
     addKeyListener(component: number, listener: number): void;
@@ -93,6 +95,22 @@ extern "C" {
         y: i32,
         width: i32,
         height: i32,
+    ) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, structural, catch, js_name = fillOval)]
+    fn fill_oval(
+        this: &AwtCallbacks,
+        graphics: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, structural, catch)]
+    fn polygon(
+        this: &AwtCallbacks,
+        graphics: u32,
+        points: Vec<i32>,
+        fill: bool,
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(method, getter, structural, js_name = copyArea)]
     fn copy_area_callback(this: &AwtCallbacks) -> JsValue;
@@ -214,6 +232,18 @@ impl AwtHost for BrowserAwt {
                 rect.size.width,
                 rect.size.height,
             ),
+            AwtEvent::FillOval { graphics, rect } => callbacks.fill_oval(
+                graphics.id(),
+                rect.x,
+                rect.y,
+                rect.size.width,
+                rect.size.height,
+            ),
+            AwtEvent::Polygon {
+                graphics,
+                points,
+                fill,
+            } => callbacks.polygon(graphics.id(), points, fill),
             AwtEvent::CopyArea {
                 graphics,
                 source,

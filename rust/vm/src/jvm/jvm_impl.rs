@@ -192,6 +192,15 @@ impl JVM {
         }
     }
 
+    pub(super) fn int_array_values(&self, reference: u32) -> anyhow::Result<Vec<i32>> {
+        match self.object(reference)? {
+            HeapObject::PrimitiveArray(element, slots) if element.ctype == JComponentType::Int => {
+                Ok(slots.iter().map(|slot| *slot as i32).collect())
+            }
+            _ => anyhow::bail!("reference is not an int array"),
+        }
+    }
+
     fn class_hierarchy(&self, mut class: Rc<JClass>) -> anyhow::Result<Vec<Rc<JClass>>> {
         let mut hierarchy = Vec::new();
         loop {
@@ -383,6 +392,20 @@ impl JVM {
             .get_mut(key)
             .map(|field| &mut field.values)
             .context("field is not in receiver")
+    }
+
+    pub(super) fn static_field_slots(
+        &mut self,
+        class: &str,
+        name_desc: &str,
+    ) -> anyhow::Result<&mut [u32; 2]> {
+        self.class_rt
+            .get_mut(class)
+            .context("class runtime info not found")?
+            .static_fields
+            .get_mut(name_desc)
+            .map(|field| &mut field.values)
+            .context("static field has no storage")
     }
 
     /// Intern a string. Retain the result if the host keeps it across ticks.
