@@ -64,6 +64,13 @@ impl AwtHost for ConsoleAwt {
                 rect.size.width,
                 rect.size.height,
             ),
+            AwtEvent::CopyArea { source, dx, dy, .. } => log::info!(
+                "[AWT] java/awt/Graphics.copyArea({}, {}, {}, {}, {dx}, {dy})",
+                source.x,
+                source.y,
+                source.size.width,
+                source.size.height
+            ),
             AwtEvent::DrawString { text, x, y, .. } => {
                 log::info!("[AWT] java/awt/Graphics.drawString({text:?}, {x}, {y})");
             }

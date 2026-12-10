@@ -128,7 +128,9 @@ mod tests {
     struct AppletDisplay {
         repaints: Rc<Cell<usize>>,
         mouse: Rc<Cell<Option<u32>>>,
+        keyboard: Rc<Cell<Option<u32>>>,
         score_drawn: Rc<Cell<bool>>,
+        horizontal_scrolls: Rc<Cell<usize>>,
     }
 
     impl AwtHost for AppletDisplay {
@@ -156,12 +158,27 @@ mod tests {
         fn event(&mut self, event: AwtEvent<'_>) -> anyhow::Result<()> {
             match event {
                 AwtEvent::Repaint { .. } => self.repaints.set(self.repaints.get() + 1),
-                AwtEvent::AddListener {
-                    kind: AwtListener::Mouse,
-                    listener,
+                AwtEvent::AddListener { kind, listener, .. } => match kind {
+                    AwtListener::Mouse => self.mouse.set(Some(listener.id())),
+                    AwtListener::Key => self.keyboard.set(Some(listener.id())),
+                },
+                AwtEvent::CopyArea {
+                    source,
+                    dx: -32,
+                    dy: 0,
                     ..
                 } => {
-                    self.mouse.set(Some(listener.id()));
+                    assert_eq!(source.x, 64);
+                    assert_eq!(source.y, 32);
+                    assert_eq!(
+                        source.size,
+                        AwtSize {
+                            width: 544,
+                            height: 352
+                        }
+                    );
+                    self.horizontal_scrolls
+                        .set(self.horizontal_scrolls.get() + 1);
                 }
                 AwtEvent::DrawString {
                     text,
@@ -184,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_press_starts_the_original_game() -> anyhow::Result<()> {
+    fn starts_the_original_game_and_scrolls_during_a_dash_jump() -> anyhow::Result<()> {
         let mut vm = JVM::new();
         jvm::stdlib_load_core(&mut vm);
         let display = AppletDisplay::default();
@@ -227,8 +244,23 @@ mod tests {
                         .expect("mouse listener must be registered");
                     vm.queue_awt_mouse_event(listener, frame == 3, 100, 40)?;
                 }
+                48 | 49 | 50 | 55 | 60 | 73 => {
+                    let keyboard = display
+                        .keyboard
+                        .get()
+                        .expect("key listener must be registered");
+                    let (pressed, code, ch) = match frame {
+                        55 | 60 => (frame == 55, 32, u16::from(b' ')),
+                        _ => (matches!(frame, 48 | 50), 39, 0xffff),
+                    };
+                    vm.queue_awt_key_event(keyboard, pressed, code, ch)?;
+                }
                 100 => {
                     assert!(display.score_drawn.get(), "the game never drew its score");
+                    assert!(
+                        display.horizontal_scrolls.get() > 1,
+                        "the map did not scroll to the right"
+                    );
                     return Ok(());
                 }
                 _ => {}

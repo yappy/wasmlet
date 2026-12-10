@@ -17,6 +17,7 @@ export interface AwtCallbacks {
     drawImage(graphics: number, image: number | undefined, x: number, y: number): boolean;
     setColor(graphics: number, r: number, g: number, b: number): void;
     fillRect(graphics: number, x: number, y: number, width: number, height: number): void;
+    copyArea?(graphics: number, x: number, y: number, width: number, height: number, dx: number, dy: number): void;
     drawString?(graphics: number, text: string, x: number, y: number, fontName: string, style: number, size: number): void;
     addKeyListener(component: number, listener: number): void;
     addMouseListener(component: number, listener: number): void;
@@ -81,6 +82,19 @@ extern "C" {
         y: i32,
         width: i32,
         height: i32,
+    ) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, getter, structural, js_name = copyArea)]
+    fn copy_area_callback(this: &AwtCallbacks) -> JsValue;
+    #[wasm_bindgen(method, structural, catch, js_name = copyArea)]
+    fn copy_area(
+        this: &AwtCallbacks,
+        graphics: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        dx: i32,
+        dy: i32,
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(method, getter, structural, js_name = drawString)]
     fn draw_string_callback(this: &AwtCallbacks) -> JsValue;
@@ -172,6 +186,27 @@ impl AwtHost for BrowserAwt {
                 rect.size.width,
                 rect.size.height,
             ),
+            AwtEvent::CopyArea {
+                graphics,
+                source,
+                dx,
+                dy,
+            } => {
+                let callback = callbacks.copy_area_callback();
+                if callback.is_null() || callback.is_undefined() {
+                    Ok(())
+                } else {
+                    callbacks.copy_area(
+                        graphics.id(),
+                        source.x,
+                        source.y,
+                        source.size.width,
+                        source.size.height,
+                        dx,
+                        dy,
+                    )
+                }
+            }
             AwtEvent::DrawString {
                 graphics,
                 text,

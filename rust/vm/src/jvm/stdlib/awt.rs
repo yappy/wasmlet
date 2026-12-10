@@ -87,6 +87,12 @@ pub enum AwtEvent<'a> {
         graphics: AwtObject,
         rect: AwtRect,
     },
+    CopyArea {
+        graphics: AwtObject,
+        source: AwtRect,
+        dx: i32,
+        dy: i32,
+    },
     DrawString {
         graphics: AwtObject,
         text: &'a str,
@@ -325,6 +331,7 @@ fn load_graphics(jvm: &mut JVM, state: &Binding) {
             native_method(0, "drawImage", draw_image),
             native_method(0, "setColor", "(Ljava/awt/Color;)V"),
             native_method(0, "fillRect", "(IIII)V"),
+            native_method(0, "copyArea", "(IIIIII)V"),
             native_method(0, "setFont", "(Ljava/awt/Font;)V"),
             native_method(0, "drawString", "(Ljava/lang/String;II)V"),
         ],
@@ -367,6 +374,20 @@ fn load_graphics(jvm: &mut JVM, state: &Binding) {
             rect: rect(&args[1..]),
         })
     });
+    bind_void(
+        jvm,
+        state,
+        GRAPHICS,
+        "copyArea(IIIIII)V",
+        |state, _, args| {
+            state.host.event(AwtEvent::CopyArea {
+                graphics: AwtObject(args[0]),
+                source: rect(&args[1..5]),
+                dx: args[5] as i32,
+                dy: args[6] as i32,
+            })
+        },
+    );
     let graphics_font = font_key.clone();
     jvm.bind_native(GRAPHICS, "setFont(Ljava/awt/Font;)V", move |vm, args| {
         if args[1] != 0 {

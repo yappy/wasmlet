@@ -89,6 +89,34 @@ export function createAwtHost(display, decodedImages, requestRepaint) {
       context.fillStyle = color;
       context.fillRect(x, y, width, height);
     },
+    copyArea(id, x, y, width, height, dx, dy) {
+      const { context } = graphics.get(id);
+      const { canvas } = context;
+      // Clip in source coordinates so both the source and destination are on the canvas.
+      const left = Math.max(x, 0, -dx);
+      const top = Math.max(y, 0, -dy);
+      const copyWidth = Math.min(x + width, canvas.width, canvas.width - dx) - left;
+      const copyHeight = Math.min(y + height, canvas.height, canvas.height - dy) - top;
+      if (copyWidth <= 0 || copyHeight <= 0) {
+        return;
+      }
+
+      const targetX = left + dx;
+      const targetY = top + dy;
+      const target = new Path2D();
+      target.rect(targetX, targetY, copyWidth, copyHeight);
+      // A self-draw snapshots the overlapping source. Replace pixels only in the target.
+      context.save();
+      try {
+        context.clip(target);
+        context.globalCompositeOperation = "copy";
+        context.drawImage(
+          canvas, left, top, copyWidth, copyHeight, targetX, targetY, copyWidth, copyHeight,
+        );
+      } finally {
+        context.restore();
+      }
+    },
     drawString(id, text, x, y, fontName, style, size) {
       if (size <= 0) {
         return;
