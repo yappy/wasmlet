@@ -124,7 +124,8 @@ fn gc_reclaims_cycles_and_reuses_ids_after_the_last_root_is_removed() -> anyhow:
     let class = vm.get_class("Node")?;
     vm.prepare_static_fields(&class)?;
 
-    let dead = vm.intern_string(Rc::new("weak".into()))?;
+    let weak_text = Rc::new(String::from("weak"));
+    let dead = vm.intern_string(Rc::clone(&weak_text))?;
     let live = vm.intern_string(Rc::new("live".into()))?;
     let node = vm.new_instance(Rc::clone(&class))?;
     let children = vm.allocate(HeapObject::ReferenceArray(vec![live, node]))?;
@@ -140,7 +141,7 @@ fn gc_reclaims_cycles_and_reuses_ids_after_the_last_root_is_removed() -> anyhow:
     assert!(vm.object(node).is_ok());
     assert!(vm.object(children).is_ok());
     assert_eq!(vm.get_string(live)?, "live");
-    assert!(!vm.strings.contains_key(&"weak".to_owned()));
+    assert!(!vm.strings.contains_key(&weak_text));
     assert!(vm.object(dead).is_err());
     assert_eq!(vm.new_string("reused".into())?, dead);
 

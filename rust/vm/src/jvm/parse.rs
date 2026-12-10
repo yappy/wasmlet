@@ -427,7 +427,7 @@ impl ConstantPool {
     fn new(pool_raw: &[ConstInfoRaw]) -> anyhow::Result<Self> {
         let mut pool = vec![ConstInfo::None; pool_raw.len()];
         for i in 1..pool_raw.len() {
-            let _ = resolve_cp(&pool_raw, &mut pool, i)?;
+            let _ = resolve_cp(pool_raw, &mut pool, i)?;
         }
 
         Ok(Self { pool })

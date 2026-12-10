@@ -64,13 +64,19 @@ pub struct Vm {
     applet: Option<u32>,
 }
 
+impl Default for Vm {
+    fn default() -> Self {
+        let mut jvm = JVM::new();
+        stdlib_load_core(&mut jvm);
+        Self { jvm, applet: None }
+    }
+}
+
 #[wasm_bindgen]
 impl Vm {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
-        let mut jvm = JVM::new();
-        stdlib_load_core(&mut jvm);
-        Self { jvm, applet: None }
+        Self::default()
     }
 
     /// Install the browser callbacks before running the applet.

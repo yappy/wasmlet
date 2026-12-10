@@ -17,6 +17,7 @@ pub use stdlib::{
     AwtEvent, AwtHost, AwtImageSource, AwtListener, AwtObject, AwtRect, AwtSize, load_awt,
 };
 
+#[derive(Default)]
 pub struct JVM {
     classes: HashMap<String, Rc<JClass>>,
     class_rt: HashMap<String, JClassRuntimeInfo>,

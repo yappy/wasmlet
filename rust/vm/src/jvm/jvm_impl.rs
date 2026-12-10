@@ -21,23 +21,7 @@ fn wide_slots(bits: u64) -> [u32; 2] {
 
 impl JVM {
     pub fn new() -> Self {
-        Self {
-            classes: Default::default(),
-            class_rt: Default::default(),
-            strings: Default::default(),
-            heap: Vec::new(),
-            free_objects: Vec::new(),
-            allocated_since_gc: 0,
-            host_roots: HashMap::new(),
-            in_tick: false,
-            awt: None,
-            native_methods: HashMap::new(),
-            applet_parameters: HashMap::new(),
-            next_thread_id: 0,
-            ready_threads: VecDeque::new(),
-            sleeping_threads: Vec::new(),
-            class_waiters: HashMap::new(),
-        }
+        Self::default()
     }
 
     pub fn load_class(&mut self, bin: &[u8]) -> anyhow::Result<()> {
@@ -2413,11 +2397,12 @@ mod tests {
         let mut vm = JVM::new();
         let mut references = Vec::new();
         for text in ["Hello, world!", "Hello, world!", "other"] {
+            let text = Rc::new(text.to_owned());
             let (mut thread, mut frame) = frame(
                 vec![
                     ConstInfo::None,
                     ConstInfo::String {
-                        string: Rc::new(text.into()),
+                        string: Rc::clone(&text),
                     },
                 ],
                 1,
@@ -2435,7 +2420,7 @@ mod tests {
                 panic!("ldc string must produce a reference");
             };
             assert_ne!(reference, 0);
-            assert_eq!(vm.strings.get(&text.to_string()), Some(&reference));
+            assert_eq!(vm.strings.get(&text), Some(&reference));
             references.push(reference);
         }
         assert_eq!(references[0], references[1]);
