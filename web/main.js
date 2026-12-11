@@ -27,9 +27,12 @@ function logError(error) {
 }
 
 try {
-  const { default: init, Vm, setLogLevel, masaoImageNames, getMasaoImage } =
+  const { default: init, Vm, setLogLevel, masaoImageNames, getMasaoImage, getBuildVersion } =
     await import("./pkg/rsmasao.js");
   await init();
+  const version = `Version: ${getBuildVersion()}`;
+  document.querySelector("#build-version").textContent = version;
+  console.log(version);
   if (logLevel !== undefined) {
     setLogLevel(logLevel);
   }

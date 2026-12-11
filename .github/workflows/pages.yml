@@ -1,0 +1,50 @@
+name: Deploy to GitHub Pages
+
+on:
+    push:
+        branches: [main]
+        tags: ['**']
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: github-pages
+    cancel-in-progress: false
+
+jobs:
+    build:
+        if: github.ref == 'refs/heads/main' || (github.event_name == 'push' && github.ref_type == 'tag')
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+                  fetch-depth: 0
+            - name: Set up Rust
+              run: |
+                  rustup toolchain install stable --profile minimal
+                  rustup default stable
+            - name: Install wasm-pack
+              run: cargo install wasm-pack --locked
+            - name: Build browser demo
+              run: ./build-web.sh release
+            - name: Upload Pages artifact
+              uses: actions/upload-pages-artifact@v4
+              with:
+                  path: dist/release
+
+    deploy:
+        needs: build
+        runs-on: ubuntu-latest
+        permissions:
+            pages: write
+            id-token: write
+        environment:
+            name: github-pages
+            url: ${{ steps.deployment.outputs.page_url }}
+        steps:
+            - name: Deploy to GitHub Pages
+              id: deployment
+              uses: actions/deploy-pages@v4

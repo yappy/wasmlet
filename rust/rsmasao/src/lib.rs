@@ -18,6 +18,22 @@ mod images;
 
 const TICK_BUDGET: usize = 10_000;
 
+/// Return the version and build details embedded at build time.
+#[wasm_bindgen(js_name = getBuildVersion)]
+pub fn get_build_version() -> String {
+    let mut details = Vec::new();
+    if let Some(date) = vm::GIT_COMMIT_DATE {
+        details.push(format!("commit: {date}"));
+    }
+    if let Some(version) = option_env!("WASM_PACK_VERSION").filter(|version| !version.is_empty()) {
+        details.push(version.to_owned());
+    }
+    if details.is_empty() {
+        return vm::GIT_VERSION.to_owned();
+    }
+    format!("{} ({})", vm::GIT_VERSION, details.join(", "))
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(start)]
 fn init_logging() -> Result<(), JsError> {

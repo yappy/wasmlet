@@ -28,7 +28,9 @@ mkdir -p -- "$output_dir"
 cp -a -- web/. "$output_dir/"
 
 rustup target add wasm32-unknown-unknown
-wasm-pack build rust/rsmasao --target web "$build_flag" --out-dir "$output_dir/pkg" -- --locked
+wasm_pack_version=$(wasm-pack --version)
+WASM_PACK_VERSION="$wasm_pack_version" \
+    wasm-pack build rust/rsmasao --target web "$build_flag" --out-dir "$output_dir/pkg" -- --locked
 
 echo "WASM code size:"
 ls -lh -- "$output_dir/pkg/rsmasao_bg.wasm"
