@@ -29,12 +29,13 @@ Rust hosts install an `AwtHost` with `vm::jvm::load_awt` after loading the core 
 With Rust installed via `rustup`, install `wasm-pack` once with `cargo install wasm-pack --locked`. Build and serve the browser page from the repository root.
 
 ```sh
-./build-web.sh                         # Debug
-WEB_PROFILE=release ./build-web.sh     # Release
-./serve-web.sh
+./build-web.sh debug
+./serve-web.sh debug
 ```
 
-Both profiles write the generated JavaScript and Wasm to `web/pkg/`. The Wasm binary embeds the `res/jclass/mc2/` classes and the five GIFs from `original/mc2/` that the applet can request.
+Use `release` in both commands for a release build. Each build copies `web/` into `dist/<profile>/` and generates the JavaScript bindings and Wasm in its `pkg/` subdirectory. The Wasm binary embeds the `res/jclass/mc2/` classes and the five GIFs from `original/mc2/` that the applet can request.
+
+Run `./clean-web.sh` to clean the Rust workspace and remove `dist/` for both profiles.
 
 Open `http://127.0.0.1:8000/`. The page decodes the embedded GIFs before calling the applet's `init()` and `start()` with the game 1 parameters. The AWT host logs calls to the console, supplies image pixels to the VM, and renders to a 512×320 canvas. When the page is hidden by navigation, it calls `stop()` and `destroy()`. Returning through the browser's back-forward cache starts a fresh instance.
 
