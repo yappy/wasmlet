@@ -1,5 +1,7 @@
 # wasmlet
 
+[![CI](https://github.com/yappy/wasmlet/actions/workflows/ci.yml/badge.svg)](https://github.com/yappy/wasmlet/actions/workflows/ci.yml)
+
 The Rust workspace is in `rust/`.
 
 | Package | Purpose |
