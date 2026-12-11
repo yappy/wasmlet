@@ -24,4 +24,7 @@ fn main() {
         "cargo::rustc-env=REPO_GIT_VERSION={}",
         version.as_deref().unwrap_or("unknown")
     );
+    if let Some(date) = git(&["show", "-s", "--format=%ci", "HEAD"]) {
+        println!("cargo::rustc-env=REPO_GIT_COMMIT_DATE={date}");
+    }
 }
