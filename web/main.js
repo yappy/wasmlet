@@ -3,7 +3,18 @@ import { bindAppletInput } from "./input.js";
 
 const status = document.querySelector("#status");
 const display = document.querySelector("#display");
+const displayScale = document.querySelector("#display-scale");
+const displayScaleValue = document.querySelector("#display-scale-value");
 const logLevel = new URLSearchParams(window.location.search).get("log")?.toLowerCase();
+
+function updateDisplayScale() {
+    const scale = displayScale.valueAsNumber;
+    display.style.width = `${display.width * scale}px`;
+    displayScaleValue.value = `${scale.toFixed(1)}×`;
+}
+
+displayScale.addEventListener("input", updateDisplayScale);
+updateDisplayScale();
 
 function logAwt(callbacks) {
   if (logLevel !== undefined && logLevel !== "debug" && logLevel !== "trace") {

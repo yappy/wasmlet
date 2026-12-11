@@ -6,24 +6,31 @@
     <title>MasaoConstruction</title>
     <script type="module" src="./main.js"></script>
     <style>
-      #display {
-        display: block;
-      }
+        #display-area {
+            overflow: auto;
+        }
 
-      #enlarge-display:checked ~ #display {
-        width: min(1024px, 100%);
-        height: auto;
-        image-rendering: pixelated;
-      }
+        #display {
+            display: block;
+            height: auto;
+            image-rendering: pixelated;
+        }
+
+        #display:focus-visible {
+            outline-offset: -2px;
+        }
     </style>
   </head>
   <body>
     <main>
       <h1>MasaoConstruction</h1>
       <p id="status" role="status">Loading the Java VM…</p>
-      <input id="enlarge-display" type="checkbox">
-      <label for="enlarge-display">Enlarge display (up to 2×)</label>
-      <canvas id="display" width="512" height="320" tabindex="0" aria-label="Masao Construction game display"></canvas>
+      <label for="display-scale">Display scale</label>
+      <input id="display-scale" type="range" min="1" max="4" step="0.1" value="1">
+      <output id="display-scale-value" for="display-scale">1.0×</output>
+      <div id="display-area">
+          <canvas id="display" width="512" height="320" tabindex="0" aria-label="Masao Construction game display"></canvas>
+      </div>
       <nav aria-label="Log level">
         Log level
         <a href="?">Default</a>

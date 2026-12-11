@@ -41,9 +41,9 @@ Run `./clean-web.sh` to clean the Rust workspace and remove `dist/` for both pro
 
 Open `http://127.0.0.1:8000/`. The page decodes the embedded GIFs before calling the applet's `init()` and `start()` with the game 1 parameters. The AWT host logs calls to the console, supplies image pixels to the VM, and renders to a 512×320 canvas. When the page is hidden by navigation, it calls `stop()` and `destroy()`. Returning through the browser's back-forward cache starts a fresh instance.
 
-The display starts at its original size. Toggle **Enlarge display (up to 2×)** to scale the display to the available width, up to 1024×640, with sharp pixel edges. The applet continues running at 512×320 while you switch modes.
+The display starts at its original size. Use **Display scale** to enlarge it from 1.0× to 4.0× in 0.1× steps. Scroll the display area when the game is wider than the page. The applet continues running at 512×320.
 
-Click the game display or focus it with Tab to use the keyboard. The browser forwards presses and releases for the arrow keys, Space, letters A–Z, digits, and the primary mouse button. Mouse coordinates use the applet's 512×320 pixel grid at either display size.
+Click the game display or focus it with Tab to use the keyboard. The browser forwards presses and releases for the arrow keys, Space, letters A–Z, digits, and the primary mouse button. Mouse coordinates use the applet's 512×320 pixel grid at every display scale.
 
 For a custom JavaScript host, pass the listener ID from `addKeyListener` to `vm.dispatchKeyEvent(listener, pressed, keyCode, keyChar, nowMs)`. Use AWT key codes and a UTF-16 code unit for `keyChar`, with `0xffff` for keys without a character. Pass the ID from `addMouseListener` to `vm.dispatchMouseEvent(listener, pressed, x, y, nowMs)`. Dispatch outside the synchronous AWT callbacks and use the same monotonic clock as `vm.tick`.
 
