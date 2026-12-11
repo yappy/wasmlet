@@ -21,7 +21,10 @@ const TICK_BUDGET: usize = 10_000;
 /// Return the Git description embedded at build time.
 #[wasm_bindgen(js_name = getBuildVersion)]
 pub fn get_build_version() -> String {
-    vm::GIT_VERSION.to_owned()
+    match option_env!("WASM_PACK_VERSION") {
+        Some(version) if !version.is_empty() => format!("{} ({version})", vm::GIT_VERSION),
+        _ => vm::GIT_VERSION.to_owned(),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
