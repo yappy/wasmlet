@@ -1,0 +1,66 @@
+name: CI
+
+on:
+    pull_request:
+    push:
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    rust:
+        name: Rust (${{ matrix.profile }})
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - profile: debug
+                      cargo_flags: ""
+                    - profile: release
+                      cargo_flags: --release
+        defaults:
+            run:
+                working-directory: rust
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - name: Set up Rust
+              run: |
+                  rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+                  rustup default stable
+            - name: Check formatting
+              run: cargo fmt --all -- --check
+            - name: Run Clippy
+              run: cargo clippy --workspace --all-targets --locked ${{ matrix.cargo_flags }}
+            - name: Run workspace tests
+              run: cargo test --workspace --locked ${{ matrix.cargo_flags }}
+
+    browser:
+        name: Browser build (${{ matrix.profile }})
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                profile: [debug, release]
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - name: Set up Rust
+              run: |
+                  rustup toolchain install stable --profile minimal
+                  rustup default stable
+            - name: Install wasm-pack
+              run: cargo install wasm-pack --locked
+            - name: Build browser demo
+              run: ./build-web.sh ${{ matrix.profile }}
+            - name: Verify browser build output
+              run: |
+                  set -e
+                  output_dir=dist/${{ matrix.profile }}
+                  test -s "$output_dir/index.html"
+                  test -s "$output_dir/pkg/rsmasao.js"
+                  test -s "$output_dir/pkg/rsmasao_bg.wasm"
