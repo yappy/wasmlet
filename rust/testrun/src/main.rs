@@ -13,6 +13,7 @@ const MASAO_RUN_DURATION: Duration = Duration::from_secs(5);
 
 /// Run the original MasaoConstruction applet or the Hello sample.
 #[derive(Parser)]
+#[command(version = vm::GIT_VERSION)]
 struct Args {
     /// Select an MC2 game by number.
     #[arg(

@@ -18,6 +18,12 @@ mod images;
 
 const TICK_BUDGET: usize = 10_000;
 
+/// Return the Git description embedded at build time.
+#[wasm_bindgen(js_name = getBuildVersion)]
+pub fn get_build_version() -> String {
+    vm::GIT_VERSION.to_owned()
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(start)]
 fn init_logging() -> Result<(), JsError> {
