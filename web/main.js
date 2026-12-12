@@ -3,7 +3,33 @@ import { bindAppletInput } from "./input.js";
 
 const status = document.querySelector("#status");
 const display = document.querySelector("#display");
+const displayArea = document.querySelector("#display-area");
+const displayScale = document.querySelector("#display-scale");
+const displayScaleValue = document.querySelector("#display-scale-value");
+const displayFullscreen = document.querySelector("#display-fullscreen");
 const logLevel = new URLSearchParams(window.location.search).get("log")?.toLowerCase();
+
+function updateDisplayScale() {
+    const scale = displayScale.valueAsNumber;
+    display.style.setProperty("--display-width", `${display.width * scale}px`);
+    displayScaleValue.value = `${scale.toFixed(1)}×`;
+}
+
+displayScale.addEventListener("input", updateDisplayScale);
+updateDisplayScale();
+
+if (document.fullscreenEnabled && displayArea.requestFullscreen) {
+    displayFullscreen.hidden = false;
+    displayFullscreen.addEventListener("click", async () => {
+        try {
+            await displayArea.requestFullscreen();
+            display.focus({ preventScroll: true });
+        } catch (error) {
+            status.textContent = "Could not enter fullscreen.";
+            logError(error);
+        }
+    });
+}
 
 function logAwt(callbacks) {
   if (logLevel !== undefined && logLevel !== "debug" && logLevel !== "trace") {
