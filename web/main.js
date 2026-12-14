@@ -7,6 +7,10 @@ const displayArea = document.querySelector("#display-area");
 const displayScale = document.querySelector("#display-scale");
 const displayScaleValue = document.querySelector("#display-scale-value");
 const displayFullscreen = document.querySelector("#display-fullscreen");
+const stageEditor = document.querySelector("#stage-editor");
+const stageSample = document.querySelector("#stage-sample");
+const stageParameters = document.querySelector("#stage-parameters");
+const stageStatus = document.querySelector("#stage-status");
 const logLevel = new URLSearchParams(window.location.search).get("log")?.toLowerCase();
 
 function updateDisplayScale() {
@@ -53,8 +57,10 @@ function logError(error) {
 }
 
 try {
-  const { default: init, Vm, setLogLevel, masaoImageNames, getMasaoImage, getBuildVersion } =
-    await import("./pkg/rsmasao.js");
+  const {
+    default: init, Vm, setLogLevel, masaoImageNames, getMasaoImage, getBuildVersion,
+    masaoGameCount, getMasaoParameters,
+  } = await import("./pkg/rsmasao.js");
   await init();
   const version = `Version: ${getBuildVersion()}`;
   document.querySelector("#build-version").textContent = version;
@@ -67,14 +73,9 @@ try {
 
   let applet;
   let timer;
+  let activeParameters = getMasaoParameters(1);
 
-  function stopApplet() {
-    clearTimeout(timer);
-    if (applet === undefined) {
-      return;
-    }
-    const { vm, input } = applet;
-    applet = undefined;
+  function disposeApplet({ vm, input }) {
     input.abort();
     try {
       vm.stopApplet(performance.now());
@@ -87,6 +88,15 @@ try {
       logError(error);
     } finally {
       vm.free();
+    }
+  }
+
+  function stopApplet() {
+    clearTimeout(timer);
+    if (applet !== undefined) {
+      const running = applet;
+      applet = undefined;
+      disposeApplet(running);
     }
   }
 
@@ -135,13 +145,15 @@ try {
     }
   }
 
-  function startApplet() {
-    const vm = new Vm();
+  function startApplet(parameters, errorStatus = status) {
+    // Keep the current applet running until the replacement has started.
     const input = new AbortController();
-    const running = {
-      vm, input, host: undefined, graphics: undefined, mouseEvents: [], repaintRequested: false,
-    };
+    let vm;
+    let running;
+    let initialized = false;
     try {
+      vm = new Vm();
+      running = { vm, input, mouseEvents: [], repaintRequested: false };
       const host = createAwtHost(display, images, () => {
         running.repaintRequested = true;
       });
@@ -150,8 +162,8 @@ try {
       vm.loadMasaoClasses();
       running.graphics = vm.createGraphics();
       host.setScreenGraphics(running.graphics);
-      vm.initApplet(performance.now());
-      applet = running;
+      vm.initAppletWithParameters(performance.now(), parameters);
+      initialized = true;
       vm.startApplet(performance.now());
       const dispatchKey = vm.dispatchKeyEvent.bind(vm);
       bindAppletInput(
@@ -160,26 +172,52 @@ try {
         (...args) => running.mouseEvents.push(args),
         input.signal,
       );
-      timer = setTimeout(tick, 0);
-      status.textContent = "Click the game display or Tab to it to use the keyboard.";
     } catch (error) {
-      if (applet === undefined) {
-        vm.free();
+      if (initialized) {
+        disposeApplet(running);
       } else {
-        stopApplet();
+        vm?.free();
       }
-      status.textContent = `Startup failed. Check the build and reload the page. ${error.message}`;
+      errorStatus.textContent = `Could not start the game. ${error.message}`;
       logError(error);
+      return false;
     }
+    stopApplet();
+    display.getContext("2d").clearRect(0, 0, display.width, display.height);
+    applet = running;
+    activeParameters = parameters;
+    timer = setTimeout(tick, 0);
+    status.textContent = "Click the game display or Tab to it to use the keyboard.";
+    return true;
   }
+
+  const gameCount = masaoGameCount();
+  for (let game = 1; game <= gameCount; game++) {
+    stageSample.add(new Option(`Game ${game}`, String(game)));
+  }
+  stageParameters.value = activeParameters;
+  document.querySelector("#stage-load").addEventListener("click", () => {
+    stageParameters.value = getMasaoParameters(Number(stageSample.value));
+    stageParameters.scrollTop = 0;
+    stageParameters.scrollLeft = 0;
+    stageStatus.textContent = "";
+  });
+  stageEditor.addEventListener("submit", (event) => {
+    event.preventDefault();
+    stageStatus.textContent = "";
+    if (startApplet(stageParameters.value, stageStatus)) {
+      display.focus();
+    }
+  });
+  stageEditor.querySelector("fieldset").disabled = false;
 
   window.addEventListener("pagehide", stopApplet);
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) {
-      startApplet();
+      startApplet(activeParameters);
     }
   });
-  startApplet();
+  startApplet(activeParameters);
 } catch (error) {
   status.textContent = `Startup failed. Check the build and reload the page. ${error.message}`;
   logError(error);

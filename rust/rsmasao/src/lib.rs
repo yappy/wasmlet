@@ -2,6 +2,7 @@ mod awt;
 
 use anyhow::Context;
 use awt::{AwtCallbacks, BrowserAwt};
+use std::collections::HashMap;
 use std::time::Duration;
 use vm::jvm::{JVM, RunStatus, ThreadId, stdlib_load_core};
 use wasm_bindgen::prelude::*;
@@ -74,6 +75,20 @@ pub fn get_masao_image(name: &str) -> Option<Vec<u8>> {
         .map(|(_, bytes)| bytes.to_vec())
 }
 
+/// Number of embedded Masao parameter sets, numbered from 1.
+#[wasm_bindgen(js_name = masaoGameCount)]
+pub fn masao_game_count() -> usize {
+    applet_parameters::MC2_GAME_COUNT
+}
+
+/// Return the original TOML for one embedded Masao game.
+#[wasm_bindgen(js_name = getMasaoParameters)]
+pub fn get_masao_parameters(game: usize) -> Result<String, JsError> {
+    applet_parameters::mc2_source(game)
+        .map(str::to_owned)
+        .map_err(js_error)
+}
+
 #[wasm_bindgen]
 pub struct Vm {
     jvm: JVM,
@@ -117,29 +132,24 @@ impl Vm {
         Ok(())
     }
 
-    /// Construct the embedded Masao applet and run its init callback.
+    /// Construct the Masao applet with the default game and run its init callback.
     #[wasm_bindgen(js_name = initApplet)]
     pub fn init_applet(&mut self, now_ms: f64) -> Result<(), JsError> {
-        (|| {
-            anyhow::ensure!(self.applet.is_none(), "the applet is already initialized");
-            let now = browser_time(now_ms)?;
-            for (name, value) in applet_parameters::load_mc2(1)? {
-                self.jvm.set_applet_parameter(&name, &value);
-            }
-            let (applet, constructor) = self.jvm.construct("MasaoConstruction", "()V", &[])?;
-            self.jvm.retain_reference(applet)?;
-            let initialized = self
-                .run_callback(constructor, now)
-                .context("MasaoConstruction.<init>")
-                .and_then(|()| self.call_applet(applet, "init()V", &[], now));
-            if let Err(error) = initialized {
-                self.jvm.release_reference(applet);
-                return Err(error);
-            }
-            self.applet = Some(applet);
-            Ok(())
-        })()
-        .map_err(js_error)
+        let parameters = applet_parameters::load_mc2(1).map_err(js_error)?;
+        self.initialize_applet(now_ms, parameters).map_err(js_error)
+    }
+
+    /// Construct the Masao applet with a TOML table of string-valued parameters.
+    #[wasm_bindgen(js_name = initAppletWithParameters)]
+    pub fn init_applet_with_parameters(
+        &mut self,
+        now_ms: f64,
+        source: &str,
+    ) -> Result<(), JsError> {
+        let parameters = toml::from_str(source)
+            .context("Invalid stage parameter TOML")
+            .map_err(js_error)?;
+        self.initialize_applet(now_ms, parameters).map_err(js_error)
     }
 
     #[wasm_bindgen(js_name = startApplet)]
@@ -239,6 +249,30 @@ impl Vm {
 }
 
 impl Vm {
+    fn initialize_applet(
+        &mut self,
+        now_ms: f64,
+        parameters: HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.applet.is_none(), "the applet is already initialized");
+        let now = browser_time(now_ms)?;
+        for (name, value) in parameters {
+            self.jvm.set_applet_parameter(&name, &value);
+        }
+        let (applet, constructor) = self.jvm.construct("MasaoConstruction", "()V", &[])?;
+        self.jvm.retain_reference(applet)?;
+        let initialized = self
+            .run_callback(constructor, now)
+            .context("MasaoConstruction.<init>")
+            .and_then(|()| self.call_applet(applet, "init()V", &[], now));
+        if let Err(error) = initialized {
+            self.jvm.release_reference(applet);
+            return Err(error);
+        }
+        self.applet = Some(applet);
+        Ok(())
+    }
+
     fn applet_callback(
         &mut self,
         signature: &str,
