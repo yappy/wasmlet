@@ -32,6 +32,25 @@
         #display:focus-visible {
             outline-offset: -2px;
         }
+
+        #stage-parameters {
+            display: block;
+            box-sizing: border-box;
+            width: 100%;
+            min-height: 12em;
+            margin-block: 0.5em;
+            font-family: monospace;
+            white-space: pre;
+        }
+
+        #stage-editor {
+            max-width: 52em;
+        }
+
+        #stage-status {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
     </style>
   </head>
   <body>
@@ -45,6 +64,18 @@
       <div id="display-area">
           <canvas id="display" width="512" height="320" tabindex="0" aria-label="Masao Construction game display"></canvas>
       </div>
+      <form id="stage-editor">
+          <fieldset disabled>
+              <legend>Stage editor</legend>
+              <label for="stage-sample">Sample game</label>
+              <select id="stage-sample"></select>
+              <button id="stage-load" type="button">Load sample</button>
+              <div><label for="stage-parameters">Stage parameters (TOML)</label></div>
+              <textarea id="stage-parameters" spellcheck="false"></textarea>
+              <button type="submit">Restart game</button>
+              <div id="stage-status" role="status"></div>
+          </fieldset>
+      </form>
       <nav aria-label="Log level">
         Log level
         <a href="?">Default</a>

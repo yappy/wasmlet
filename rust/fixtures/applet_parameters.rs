@@ -12,10 +12,14 @@ const MC2_PARAMETERS: [&str; 15] =
 
 pub const MC2_GAME_COUNT: usize = MC2_PARAMETERS.len();
 
-pub fn load_mc2(game: usize) -> anyhow::Result<HashMap<String, String>> {
-    let source = game
-        .checked_sub(1)
+pub fn mc2_source(game: usize) -> anyhow::Result<&'static str> {
+    game.checked_sub(1)
         .and_then(|index| MC2_PARAMETERS.get(index))
-        .with_context(|| format!("expected an MC2 game number from 1 to {MC2_GAME_COUNT}"))?;
-    toml::from_str(source).with_context(|| format!("invalid MC2 parameters in {game}.toml"))
+        .copied()
+        .with_context(|| format!("expected an MC2 game number from 1 to {MC2_GAME_COUNT}"))
+}
+
+pub fn load_mc2(game: usize) -> anyhow::Result<HashMap<String, String>> {
+    toml::from_str(mc2_source(game)?)
+        .with_context(|| format!("invalid MC2 parameters in {game}.toml"))
 }
